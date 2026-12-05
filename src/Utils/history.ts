@@ -2,6 +2,7 @@ import { pipeline } from 'stream/promises'
 import { promisify } from 'util'
 import { createInflate, inflate } from 'zlib'
 import { proto } from '../../WAProto/index.js'
+import { createDecompressorStreamHybrid, isHybridEnabled, processHistorySyncHybrid } from '../Hybrid/bridge'
 import type { Chat, Contact, LIDMapping, WAMessage } from '../Types'
 import { WAMessageStubType } from '../Types'
 import { isHostedLidUser, isHostedPnUser, isLidUser, isPnUser } from '../WABinary'
@@ -33,8 +34,10 @@ const extractPnFromMessages = (messages: proto.IHistorySyncMsg[]): string | unde
 export const downloadHistory = async (msg: proto.Message.IHistorySyncNotification, options: RequestInit) => {
 	const stream = await downloadContentFromMessage(msg, 'md-msg-hist', { options })
 	// Pipe decrypted stream directly through zlib inflate
-	// This avoids allocating an intermediate buffer for the compressed data
-	const inflater = createInflate()
+	// This avoids allocating an intermediate buffer for the compressed data.
+	// Fase 10 wiring (R-8 site 2): with BAILEYS_HYBRID_COMPRESSION=1 (and
+	// the R-6 history path not in use) the inflate runs in Rust.
+	const inflater = createDecompressorStreamHybrid('zlib') ?? createInflate()
 	const chunks: Buffer[] = []
 	inflater.on('data', (chunk: Buffer) => chunks.push(chunk))
 	await pipeline(stream, inflater)
@@ -144,6 +147,34 @@ export const downloadAndProcessHistorySyncNotification = async (
 	options: RequestInit,
 	logger?: ILogger
 ) => {
+	// Fase 10 wiring (R-6): with BAILEYS_HYBRID_HISTORY=1 the whole blob
+	// — inflate, parse, extraction — runs in the Rust streaming core and
+	// the result feeds the same messaging-history.set flow. The hybrid
+	// verdicts (HISTORY_INFLATE / HISTORY_PROTO / HISTORY_TOO_LARGE /
+	// HISTORY_BACKPRESSURE) reject here exactly where the TS path
+	// throws on a corrupt blob: the caller treats both as a failed
+	// history sync, never as a partial success. The path is chosen
+	// before any download happens.
+	if (isHybridEnabled('history')) {
+		if (msg.initialHistBootstrapInlinePayload) {
+			const processed = await processHistorySyncHybrid(msg.initialHistBootstrapInlinePayload)
+			if (processed) {
+				return processed
+			}
+		} else {
+			const stream = await downloadContentFromMessage(msg, 'md-msg-hist', { options })
+			const chunks: Buffer[] = []
+			for await (const chunk of stream) {
+				chunks.push(chunk as Buffer)
+			}
+
+			const processed = await processHistorySyncHybrid(Buffer.concat(chunks))
+			if (processed) {
+				return processed
+			}
+		}
+	}
+
 	let historyMsg: proto.HistorySync
 	if (msg.initialHistBootstrapInlinePayload) {
 		historyMsg = proto.HistorySync.decode(await inflatePromise(msg.initialHistBootstrapInlinePayload))

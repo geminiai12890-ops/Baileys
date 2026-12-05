@@ -13,7 +13,13 @@ import { pipeline } from 'stream/promises'
 import { deflateSync, gzipSync } from 'zlib'
 import { proto } from '../../../WAProto/index.js'
 import { NOISE_WA_HEADER } from '../../Defaults'
-import { createDecompressorStreamHybrid, getCodecRoutingStats, makeNoiseHandlerForSocket } from '../../Hybrid/bridge'
+import {
+	createDecompressorStreamHybrid,
+	getCodecRoutingStats,
+	getHistoryRoutingStats,
+	makeNoiseHandlerForSocket
+} from '../../Hybrid/bridge'
+import { downloadAndProcessHistorySyncNotification } from '../../Utils/history'
 import type { KeyPair } from '../../Types'
 import { aesDecryptGCM, aesEncryptGCM, Curve, hkdf } from '../../Utils/crypto'
 import { makeNoiseHandler } from '../../Utils/noise-handler'
@@ -463,5 +469,92 @@ describe('Fase 10 wiring: noise handler at the socket interface', () => {
 				return h
 			})
 		).toThrow('noise intermediate certificate signature invalid')
+	})
+})
+
+describe('Fase 10 wiring: history sync processing', () => {
+	const buildInlinePayload = () => {
+		const sync = proto.HistorySync.create({
+			syncType: proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+			progress: 42,
+			phoneNumberToLidMappings: [{ lidJid: '11111111111111@lid', pnJid: '1234567890123@s.whatsapp.net' }],
+			conversations: [
+				{
+					id: '1234567890123@s.whatsapp.net',
+					name: 'Alice',
+					lastMsgTimestamp: 1_700_000_000,
+					messages: [
+						{
+							message: {
+								key: { remoteJid: '1234567890123@s.whatsapp.net', fromMe: false, id: 'HIST1' },
+								messageTimestamp: 1_700_000_000,
+								message: { conversation: 'hello from history' }
+							}
+						},
+						{
+							message: {
+								key: { remoteJid: '1234567890123@s.whatsapp.net', fromMe: true, id: 'HIST2' },
+								messageTimestamp: 1_700_000_100,
+								message: { conversation: 'reply from history' }
+							}
+						}
+					]
+				},
+				{
+					id: '999999999@g.us',
+					name: 'Group',
+					lastMsgTimestamp: 1_700_000_200,
+					messages: []
+				}
+			],
+			pastParticipants: [
+				{
+					groupJid: '999999999@g.us',
+					pastParticipants: [{ userJid: '555@s.whatsapp.net', leaveReason: 1, leaveTs: 1_699_000_000 }]
+				}
+			]
+		})
+		return deflateSync(Buffer.from(proto.HistorySync.encode(sync).finish()))
+	}
+
+	it('processes an inline payload through the Rust path with results identical to TS', async () => {
+		const payload = buildInlinePayload()
+		setFlags({})
+		const expected = await downloadAndProcessHistorySyncNotification(
+			{ initialHistBootstrapInlinePayload: payload },
+			{}
+		)
+
+		const before = getHistoryRoutingStats()
+		setFlags({ BAILEYS_HYBRID_HISTORY: '1' })
+		const actual = await downloadAndProcessHistorySyncNotification(
+			{ initialHistBootstrapInlinePayload: payload },
+			{}
+		)
+		const after = getHistoryRoutingStats()
+
+		expect(after.rustRuns - before.rustRuns).toBe(1)
+		expect(actual.syncType).toBe(expected.syncType)
+		expect(actual.progress).toBe(expected.progress)
+		expect(actual.lidPnMappings).toEqual(expected.lidPnMappings)
+		expect(actual.chats).toEqual(expected.chats)
+		expect(actual.contacts).toEqual(expected.contacts)
+		expect(actual.messages.map(m => ({ key: m.key, message: m.message }))).toEqual(
+			expected.messages.map(m => ({ key: m.key, message: m.message }))
+		)
+		expect(actual.pastParticipants).toEqual(expected.pastParticipants)
+	})
+
+	it('rejects a corrupt inline payload on both paths (a failed blob must not silently succeed)', async () => {
+		const corrupt = Buffer.from('definitely not a zlib history blob')
+		setFlags({})
+		await expect(
+			downloadAndProcessHistorySyncNotification({ initialHistBootstrapInlinePayload: corrupt }, {})
+		).rejects.toThrow()
+
+		setFlags({ BAILEYS_HYBRID_HISTORY: '1' })
+		await expect(
+			downloadAndProcessHistorySyncNotification({ initialHistBootstrapInlinePayload: corrupt }, {})
+		).rejects.toThrow(/HISTORY_/)
 	})
 })
