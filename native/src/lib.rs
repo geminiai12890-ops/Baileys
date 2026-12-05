@@ -7,9 +7,10 @@
 //! - Errors are codes, not panics: `CORE_NOT_FOUND`, `PANIC`.
 
 mod codec;
+mod noise;
 mod tokens;
 
-use napi::bindgen_prelude::{BigInt, Buffer, Error, Result};
+use napi::bindgen_prelude::{BigInt, Buffer, Error, Result, Uint8Array};
 use napi_derive::napi;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -18,6 +19,7 @@ use std::sync::{Mutex, OnceLock};
 
 struct ConnectionCore {
     id: u64,
+    noise: Option<noise::NoiseState>,
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, ConnectionCore>> {
@@ -60,7 +62,7 @@ fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 pub fn create_core() -> Result<u64> {
     guard(|| {
         let id = next_id();
-        lock_registry().insert(id, ConnectionCore { id });
+        lock_registry().insert(id, ConnectionCore { id, noise: None });
         Ok(id)
     })
 }
@@ -125,4 +127,181 @@ pub fn decode_node_stanza(stanza: Buffer) -> Result<napi::bindgen_prelude::Uint8
 #[napi]
 pub fn test_panic(_id: BigInt) -> Result<()> {
     guard(|| panic!("deliberate test panic"))
+}
+
+// ---------------------------------------------------------------------------
+// R-2: Noise handshake + framing. All state lives inside the core (B2);
+// every call crosses once with flat buffers (B1); errors are structured
+// strings (B5) — certificate failures carry the exact TS messages.
+// ---------------------------------------------------------------------------
+
+fn with_noise<T>(id: u64, f: impl FnOnce(&mut noise::NoiseState) -> Result<T>) -> Result<T> {
+    let mut cores = lock_registry();
+    match cores.get_mut(&id) {
+        Some(core) => match &mut core.noise {
+            Some(state) => f(state),
+            None => Err(Error::from_reason(format!(
+                "NOISE_NOT_INITIALIZED: core {id} has no noise state"
+            ))),
+        },
+        None => Err(Error::from_reason(format!(
+            "CORE_NOT_FOUND: no live core with id {id}"
+        ))),
+    }
+}
+
+fn opt_bytes(b: &Option<Buffer>) -> Option<&[u8]> {
+    b.as_ref().map(|b| &b[..])
+}
+
+#[napi]
+pub fn noise_init(
+    id: BigInt,
+    ephemeral_private: Buffer,
+    ephemeral_public: Buffer,
+    noise_header: Buffer,
+    routing_info: Option<Buffer>,
+    cert_root_public: Option<Buffer>,
+    cert_root_serial: Option<u32>,
+) -> Result<bool> {
+    let id = id.get_u64().1;
+    guard(move || {
+        let mut cores = lock_registry();
+        match cores.get_mut(&id) {
+            Some(core) => {
+                core.noise = Some(noise::NoiseState::new(
+                    &ephemeral_private,
+                    &ephemeral_public,
+                    &noise_header,
+                    opt_bytes(&routing_info),
+                    opt_bytes(&cert_root_public),
+                    cert_root_serial,
+                ));
+                Ok(true)
+            }
+            None => Err(Error::from_reason(format!(
+                "CORE_NOT_FOUND: no live core with id {id}"
+            ))),
+        }
+    })
+}
+
+#[napi]
+pub fn noise_authenticate(id: BigInt, data: Buffer) -> Result<bool> {
+    let id = id.get_u64().1;
+    guard(move || {
+        with_noise(id, |state| {
+            state.authenticate(&data);
+            Ok(true)
+        })
+    })
+}
+
+#[napi]
+pub fn noise_mix_into_key(id: BigInt, data: Buffer) -> Result<bool> {
+    let id = id.get_u64().1;
+    guard(move || {
+        with_noise(id, |state| {
+            state.mix_into_key(&data);
+            Ok(true)
+        })
+    })
+}
+
+#[napi]
+pub fn noise_process_handshake(
+    id: BigInt,
+    server_ephemeral: Buffer,
+    server_static: Buffer,
+    server_payload: Buffer,
+    noise_private: Buffer,
+    noise_public: Buffer,
+) -> Result<Uint8Array> {
+    let id = id.get_u64().1;
+    guard(move || {
+        with_noise(id, |state| {
+            state
+                .process_handshake(&server_ephemeral, &server_static, &server_payload, &noise_private, &noise_public)
+                .map(Uint8Array::from)
+                .map_err(Error::from_reason)
+        })
+    })
+}
+
+#[napi]
+pub fn noise_encrypt(id: BigInt, data: Buffer) -> Result<Uint8Array> {
+    let id = id.get_u64().1;
+    guard(move || {
+        with_noise(id, |state| {
+            state.encrypt(&data).map(Uint8Array::from).map_err(Error::from_reason)
+        })
+    })
+}
+
+#[napi]
+pub fn noise_decrypt(id: BigInt, data: Buffer) -> Result<Uint8Array> {
+    let id = id.get_u64().1;
+    guard(move || {
+        with_noise(id, |state| {
+            state.decrypt(&data).map(Uint8Array::from).map_err(Error::from_reason)
+        })
+    })
+}
+
+#[napi]
+pub fn noise_finish_init(id: BigInt) -> Result<bool> {
+    let id = id.get_u64().1;
+    guard(move || {
+        with_noise(id, |state| {
+            state.finish_init();
+            Ok(true)
+        })
+    })
+}
+
+#[napi]
+pub fn noise_encode_frame(id: BigInt, data: Buffer) -> Result<Uint8Array> {
+    let id = id.get_u64().1;
+    guard(move || {
+        with_noise(id, |state| {
+            state.encode_frame(&data).map(Uint8Array::from).map_err(Error::from_reason)
+        })
+    })
+}
+
+/// Feed raw socket bytes; returns one flat buffer:
+/// `u32be frameCount + (u32be len + frame bytes)*` — the bridge splits
+/// it into the frame list (one crossing per chunk, B1).
+#[napi]
+pub fn noise_feed_bytes(id: BigInt, chunk: Buffer) -> Result<Uint8Array> {
+    let id = id.get_u64().1;
+    guard(move || {
+        with_noise(id, |state| {
+            let frames = state.feed_bytes(&chunk).map_err(Error::from_reason)?;
+            let total: usize = 4 + frames.iter().map(|f| 4 + f.len()).sum::<usize>();
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+            for frame in &frames {
+                out.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+                out.extend_from_slice(frame);
+            }
+            Ok(Uint8Array::from(out))
+        })
+    })
+}
+
+/// Stateless certificate-chain verification (7.0.2 semantics, exact TS
+/// error strings). Returns `true` on success, throws on any failure.
+#[napi]
+pub fn noise_verify_cert_chain(
+    cert_chain: Buffer,
+    server_static: Buffer,
+    root_public: Option<Buffer>,
+    root_serial: Option<u32>,
+) -> Result<bool> {
+    guard(move || {
+        noise::verify_cert_chain(&cert_chain, &server_static, opt_bytes(&root_public), root_serial)
+            .map(|_| true)
+            .map_err(Error::from_reason)
+    })
 }

@@ -253,10 +253,148 @@ fresh runs in this session).
   the same class ruled on in Phase 2), not a per-account figure; the
   Task 0 baseline process ended at 164 MB on its lighter loop mix.
 
+## Phase 3 — R-2 Noise handshake + framing in Rust
+
+Skills: executing-plans (phase completed incl. all in-phase follow-ups
+before reporting, per Jev's standing rule), test-driven-development
+(interop harness written first, watched failing on the missing
+`noiseInit` export), systematic-debugging (the certificate-signature
+investigation below; the mirrored-pair interop correction; the bench
+loop-count bugs), verification-before-completion (all numbers and
+test outcomes below are fresh runs in this session).
+
+- **What 7.0.2 verifies (documented before porting, from
+  `src/Utils/noise-handler.ts` `verifyNoiseCertificateChain`):** the
+  CertChain protobuf (leaf = field 1, intermediate = field 2;
+  NoiseCertificate { details = 1, signature = 2 }; Details { serial =
+  1 u32, issuerSerial = 2 u32, key = 3 bytes, notBefore/notAfter
+  present but **not checked** }) is verified as a chain: (1) the
+  intermediate's issuerSerial must equal the root serial
+  (`WA_CERT_DETAILS.SERIAL` = 0 by default, or
+  `noiseCertificateRoot.serial ?? 0`); (2) the intermediate's
+  signature must verify under the root public key
+  (`WA_CERT_DETAILS.PUBLIC_KEY` hex `142375…ee6b`, or the configured
+  root) over its raw Details bytes; (3) the leaf's issuerSerial must
+  equal the intermediate's serial; (4) the leaf's signature must
+  verify under the intermediate's key; (5) the leaf key must equal
+  the decrypted server static key of this handshake. Missing
+  serial/issuerSerial/key/details/signature each produce a specific
+  Boom-400 message. There is **no** pinned-serial-only shortcut and
+  no validity-window check — the Rust port reproduces all of it,
+  error strings included, and the standalone verifier is exported
+  (`noiseVerifyCertChain`) so the parity harness checks every TS
+  error message case-for-case.
+- **Implementation** (`native/src/noise.rs`, state inside the
+  ConnectionCore per B2): full Noise_XX state machine mirroring the
+  TS handler step for step — 32-byte padded protocol-name hash,
+  shared handshake counter reset by `mixIntoKey`, HKDF-SHA256
+  (salt = current salt, info = "") with enc = dec = second half,
+  `finishInit` transport split (enc = first half, dec = second),
+  intro header with the ED/routing-info variant, 3-byte framing with
+  partial-chunk reassembly. Primitives from established crates only
+  (aes-gcm, sha2, hmac/hkdf, x25519-dalek, curve25519-dalek); nothing
+  hand-rolled except the XEdDSA-style verify glue and a minimal
+  protobuf reader for the CertChain messages. No key material is
+  logged or embedded in errors (§11). All entry points remain
+  panic-caught; a garbage frame surfaces a structured error and the
+  core stays destroyable (asserted in the harness).
+- **Systematic debugging — the signature scheme is not XEdDSA.**
+  First implementation used textbook XEdDSA verification
+  (Montgomery→Edwards sign 0, SHA-512(R‖A‖M)) and rejected ~half of
+  libsignal's valid signatures; trying both signs won 0 of the
+  remainder. Reading the actual source (`libsignal/src/curve.js` →
+  `curve25519-js` `curve25519_sign`/`curve25519_sign_open`, a ref10
+  `crypto_sign` port) showed the real scheme: the signer clamps the
+  raw Curve25519 private key into an Ed25519 scalar, signs with the
+  resulting Edwards point, and **smuggles A's sign bit in the top
+  bit of signature byte 63**. Verification restores the sign from
+  the signature, masks it out of S (unmasked S is non-canonical,
+  which is exactly why the textbook check failed), converts the
+  Montgomery key with that sign, and checks the plain Ed25519
+  equation. Implemented as such; a 40-key probe went from 18–26/40
+  to full parity, and the harness's chain factory (fresh random keys
+  every run) passes repeatedly.
+- **Interop harness** (`native/noise-interop.test.mjs`, TDD RED
+  first): certificate parity (valid chain under its own root; the
+  same chain under WhatsApp's default root; foreign
+  intermediate/leaf signers; wrong issuer serials; missing
+  serial/issuerSerial/key/leaf; static-key mismatch; garbage bytes —
+  each with the exact TS message); full handshake against a
+  deterministic mock Noise responder built from the TS primitives —
+  TS client and Rust client produce **byte-identical** keyEnc,
+  payloadEnc and transport frames from the same ServerHello, with
+  and without routing info; transport interop both directions
+  through each client's mirrored server (two identical clients
+  cannot decrypt each other — write/read halves are mirrored, an
+  early version of the harness tried and corrected this); server
+  frames fed to Rust split at **every** byte position; two frames in
+  one chunk; frame + partial frame; garbage ciphertext → structured
+  error, process alive; foreign-root handshake without
+  `noiseCertificateRoot` rejected with the TS message; flag-off
+  fallback completes the same handshake via the TS handler.
+  Result: **all assertions passed, 3 consecutive runs** (fresh random
+  keys each run).
+- **Deliberate divergence (design R-2 requirement):** inbound
+  buffering is capped at one maximal frame (0xFFFFFF) + 64 KiB;
+  overshoot returns `NOISE_FRAME_TOO_LARGE` and clears the buffer.
+  The TS handler has no cap; ours only triggers on input that could
+  never complete a legitimate frame.
+- **Benchmark** (`bench/noise-bench.mjs`, median of 3; this VM's CPU
+  is heavily throttled/shared and round-to-round variance reaches
+  3–7×, so figures are ranges across the session's four runs):
+  handshake (client side) TS 23–28 ops/s vs Rust 1,274–1,757
+  (**~50–70×** — the TS path pays pure-JS curve25519-js signature
+  verification and protobuf decoding per handshake); transport
+  encrypt 245 B: 91–106k vs 273–294k (~2.9×); decrypt 245 B:
+  98–137k vs 202–252k (~1.9×); encrypt 16 KB: 5.8–11.2k vs
+  14.7–24.4k (~2×); decrypt 16 KB (primitive): TS 16.9–51k vs Rust
+  11.9–20.4k — Rust at or below TS in the bridge path; feed path
+  (8×16 KB frames/chunk): TS decrypt-loop 27.4k frames/s vs Rust
+  feedBytes 21.2k frames/s in the final run. Isolation measurements
+  explain the large-frame decrypt picture: in-process Rust AES-GCM
+  decrypt runs at **678 MB/s vs Node OpenSSL's 257 MB/s** (AES-NI is
+  present on this CPU and used — the §10.5 hardware-crypto gate is
+  satisfied), while the raw napi export without the bridge wrapper
+  measures 13–20k ops/s at 16 KB — i.e. the residual is per-crossing
+  transit/copy cost plus this VM's variance, the same structural
+  lesson as R-1's flat transit, not the cryptography. Two bench
+  bugs of mine were caught and fixed during the phase (workload
+  functions not looping `iterations`; a missing import) — the
+  absurd intermediate numbers (115M ops/s) were discarded, not
+  reported.
+- **In-phase follow-ups fixed (tidiness gate):** bridge input copies
+  removed where callers already pass Buffers (`asBuffer` guard —
+  16 KB encrypt rose from ~14.7k to ~24.4k ops/s in the following
+  run); pre-existing R-1 dead code in `codec.rs` (unused
+  `Content`/`FlatNode`/`write_flat_node`/`FlatReader::{string,node}`)
+  removed — cargo now builds with **zero warnings** and parity still
+  passes; `bridge.ts` lint brought to zero errors (import sort,
+  padding, prettier, and a `max-depth` restructure extracting
+  `tryNativeNoiseHandler`). Repo lint total is back to exactly the
+  **10 pre-existing errors** in untouched files (Types/Call.ts,
+  Utils/decode-wa-message.ts, Utils/signal.ts, WABinary/jid-utils.ts,
+  __tests__/Socket/remote-input-hardening.test.ts).
+- **Verification (fresh, final state):** interop harness all passed
+  (×3 runs); full jest **505/505 tests, 36/36 suites**; Task 1 smoke
+  test all passed; R-1 codec parity **243/243**; `npm run build`
+  exit 0; cargo release build zero warnings.
+- **Shortcomings named, not hidden:** (1) large-frame (16 KB)
+  decrypt/feed through the bridge measures at parity or slightly
+  below TS on this VM despite the faster in-process crypto — the
+  napi per-crossing transit is the identified residual; the design's
+  answer is the same as R-1's (amortise crossings — feedBytes already
+  decrypts whole chunks inside Rust; per-frame primitive calls are
+  not the socket path), and a caller-provided output buffer would be
+  the next optimisation if a future phase needs it. (2) Bench
+  variance on this shared VM is large; all figures above are
+  medians-of-3 reported as ranges, and handshake/transport ratios
+  should be re-measured on a quieter machine before being quoted
+  elsewhere. Nothing else is outstanding from this phase: no socket
+  call sites were rewired (by design), the flag remains default-off.
+
 ## Not done / next
 
 - No push performed (main agent pushes via GitHub API after review).
-- R-1 is now fully tidied: parity 100%, encode wins where it should,
-  decode honestly stays TS. Next per design: R-2 Noise + framing in
-  Rust — noting the Phase 2 lesson that per-stanza fixed bridge
-  overhead dominates small inputs.
+- R-2 is complete: handshake + framing in Rust, 7.0.2 certificate
+  semantics reproduced exactly, interop-proven against the TS
+  handler. Next per design: R-3 WAProto protobuf in Rust.

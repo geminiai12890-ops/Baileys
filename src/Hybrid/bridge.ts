@@ -1,7 +1,10 @@
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { decodeBinaryNode, encodeBinaryNode, type BinaryNode } from '../WABinary/index.js'
+import type { KeyPair, NoiseCertificateRoot } from '../Types/index.js'
+import type { ILogger } from '../Utils/logger.js'
+import { makeNoiseHandler, verifyNoiseCertificateChain } from '../Utils/noise-handler.js'
+import { type BinaryNode, decodeBinaryNode, encodeBinaryNode } from '../WABinary/index.js'
 
 /**
  * Task 1 bridge skeleton between TypeScript and the Rust `ConnectionCore`.
@@ -22,6 +25,36 @@ type NativeCoreBindings = {
 	testPanic: (id: bigint) => void
 	encodeNodeStanza?: (flat: Buffer) => Buffer
 	decodeNodeStanza?: (stanza: Buffer) => Buffer
+	noiseInit?: (
+		id: bigint,
+		ephemeralPrivate: Buffer,
+		ephemeralPublic: Buffer,
+		noiseHeader: Buffer,
+		routingInfo: Buffer | undefined,
+		certRootPublic: Buffer | undefined,
+		certRootSerial: number | undefined
+	) => boolean
+	noiseAuthenticate?: (id: bigint, data: Buffer) => boolean
+	noiseMixIntoKey?: (id: bigint, data: Buffer) => boolean
+	noiseProcessHandshake?: (
+		id: bigint,
+		serverEphemeral: Buffer,
+		serverStatic: Buffer,
+		serverPayload: Buffer,
+		noisePrivate: Buffer,
+		noisePublic: Buffer
+	) => Buffer
+	noiseEncrypt?: (id: bigint, data: Buffer) => Buffer
+	noiseDecrypt?: (id: bigint, data: Buffer) => Buffer
+	noiseFinishInit?: (id: bigint) => boolean
+	noiseEncodeFrame?: (id: bigint, data: Buffer) => Buffer
+	noiseFeedBytes?: (id: bigint, chunk: Buffer) => Buffer
+	noiseVerifyCertChain?: (
+		certChain: Buffer,
+		serverStatic: Buffer,
+		rootPublic: Buffer | undefined,
+		rootSerial: number | undefined
+	) => boolean
 }
 
 let cachedNative: NativeCoreBindings | null | undefined
@@ -114,7 +147,7 @@ const validAttrs = (n: BinaryNode): [string, string][] => {
 		}
 	}
 
-	return entries as [string, string][]
+	return entries
 }
 
 const contentKind = (n: BinaryNode): 0 | 1 | 2 | 3 => {
@@ -138,11 +171,13 @@ export const flattenNode = (node: BinaryNode): Buffer => {
 			buf = bigger
 		}
 	}
+
 	const writeU32 = (v: number) => {
 		ensure(4)
 		buf.writeUInt32BE(v, pos)
 		pos += 4
 	}
+
 	const writeStr = (s: string) => {
 		const len = Buffer.byteLength(s, 'utf-8')
 		writeU32(len)
@@ -200,6 +235,7 @@ export const unflattenNode = (buf: Buffer): BinaryNode => {
 		pos += 4
 		return v
 	}
+
 	const readStr = (): string => {
 		const len = readU32()
 		// Decode in place: subarray() would allocate a view per string.
@@ -207,6 +243,7 @@ export const unflattenNode = (buf: Buffer): BinaryNode => {
 		pos += len
 		return s
 	}
+
 	const readNode = (): BinaryNode => {
 		const kind = buf[pos++]!
 		const tag = readStr()
@@ -374,4 +411,227 @@ export const encodeBinaryNodeHybrid = (node: BinaryNode): Buffer => {
 export const decodeBinaryNodeHybrid = async (stanza: Buffer): Promise<BinaryNode> => {
 	codecStats.tsDecode++
 	return decodeBinaryNode(stanza)
+}
+
+// ---------------------------------------------------------------------------
+// R-2: Noise handshake + framing.
+//
+// `makeNoiseHandlerHybrid` mirrors the shape of `makeNoiseHandler` from
+// src/Utils/noise-handler.ts (the methods the socket layer uses), with
+// two deliberate differences:
+// - `finishInit` is synchronous (the Rust state transition is instant;
+//   the TS one is async only because it flushes buffered frames, and
+//   the bridge surface keeps frames flowing through `feedBytes`).
+// - `feedBytes(chunk)` returns the complete frames' payloads (raw
+//   before transport, decrypted after) instead of invoking a callback
+//   with decoded BinaryNodes: BinaryNode decoding stays with the
+//   socket/codec layer in the hybrid design.
+// Gated by BAILEYS_HYBRID_NOISE=1 (default off); on any native failure
+// at setup time it falls back to the pure-TS handler. Certificate
+// verification in Rust reproduces 7.0.2's full-chain semantics and
+// error strings, including the `noiseCertificateRoot` mock-server
+// option (see native/src/noise.rs). No key material is logged here.
+// ---------------------------------------------------------------------------
+
+export type NoiseServerHello = {
+	ephemeral: Uint8Array
+	static: Uint8Array
+	payload: Uint8Array
+}
+
+export type HybridNoiseHandler = {
+	readonly isNative: boolean
+	encrypt: (plaintext: Uint8Array) => Buffer
+	decrypt: (ciphertext: Uint8Array) => Buffer
+	authenticate: (data: Uint8Array) => void
+	mixIntoKey: (data: Uint8Array) => void
+	processHandshake: (handshake: { serverHello: NoiseServerHello }, noiseKey: KeyPair) => Buffer
+	finishInit: () => void
+	encodeFrame: (data: Uint8Array) => Buffer
+	feedBytes: (chunk: Uint8Array) => Buffer[]
+	destroy: () => void
+}
+
+export type HybridNoiseOptions = {
+	keyPair: KeyPair
+	NOISE_HEADER: Uint8Array
+	logger?: ILogger
+	routingInfo?: Buffer
+	certificateRoot?: NoiseCertificateRoot
+}
+
+const silentLogger = (): ILogger => {
+	const logger = {
+		level: 'silent',
+		trace: () => {},
+		debug: () => {},
+		info: () => {},
+		warn: () => {},
+		error: () => {},
+		fatal: () => {},
+		child: () => logger
+	}
+	return logger
+}
+
+const splitFedFrames = (flat: Buffer): Buffer[] => {
+	const count = flat.readUInt32BE(0)
+	const frames: Buffer[] = []
+	let pos = 4
+	for (let i = 0; i < count; i++) {
+		const len = flat.readUInt32BE(pos)
+		pos += 4
+		frames.push(flat.subarray(pos, pos + len))
+		pos += len
+	}
+
+	return frames
+}
+
+const tryNativeNoiseHandler = (options: HybridNoiseOptions): HybridNoiseHandler | null => {
+	if (process.env.BAILEYS_HYBRID_NOISE !== '1' || !isNativeAvailable()) {
+		return null
+	}
+
+	const native = loadNative()
+	if (!native?.noiseInit || !native.noiseProcessHandshake || !native.noiseFeedBytes) {
+		return null
+	}
+
+	let coreId: bigint | null = null
+	try {
+		coreId = native.createCore()
+		native.noiseInit(
+			coreId,
+			Buffer.from(options.keyPair.private),
+			Buffer.from(options.keyPair.public),
+			Buffer.from(options.NOISE_HEADER),
+			options.routingInfo,
+			options.certificateRoot ? Buffer.from(options.certificateRoot.publicKey) : undefined,
+			options.certificateRoot?.serial
+		)
+	} catch {
+		if (coreId !== null) {
+			try {
+				native.destroyCore(coreId)
+			} catch {
+				// the core is gone either way; the TS fallback follows
+			}
+		}
+
+		return null
+	}
+
+	const id = coreId
+	// Buffer.from(uint8array) always copies; socket-side callers hand
+	// us Buffers, so only copy when needed.
+	const asBuffer = (data: Uint8Array): Buffer => (Buffer.isBuffer(data) ? data : Buffer.from(data))
+	return {
+		isNative: true,
+		encrypt: plaintext => Buffer.from(native.noiseEncrypt!(id, asBuffer(plaintext))),
+		decrypt: ciphertext => Buffer.from(native.noiseDecrypt!(id, asBuffer(ciphertext))),
+		authenticate: data => {
+			native.noiseAuthenticate!(id, asBuffer(data))
+		},
+		mixIntoKey: data => {
+			native.noiseMixIntoKey!(id, asBuffer(data))
+		},
+		processHandshake: ({ serverHello }, noiseKey) =>
+			Buffer.from(
+				native.noiseProcessHandshake!(
+					id,
+					asBuffer(serverHello.ephemeral),
+					asBuffer(serverHello.static),
+					asBuffer(serverHello.payload),
+					asBuffer(noiseKey.private),
+					asBuffer(noiseKey.public)
+				)
+			),
+		finishInit: () => {
+			native.noiseFinishInit!(id)
+		},
+		encodeFrame: data => Buffer.from(native.noiseEncodeFrame!(id, asBuffer(data))),
+		feedBytes: chunk => splitFedFrames(Buffer.from(native.noiseFeedBytes!(id, asBuffer(chunk)))),
+		destroy: () => {
+			native.destroyCore(id)
+		}
+	}
+}
+
+export const makeNoiseHandlerHybrid = (options: HybridNoiseOptions): HybridNoiseHandler => {
+	const nativeHandler = tryNativeNoiseHandler(options)
+	if (nativeHandler) {
+		return nativeHandler
+	}
+
+	const handler = makeNoiseHandler({
+		keyPair: options.keyPair,
+		NOISE_HEADER: options.NOISE_HEADER,
+		logger: options.logger ?? silentLogger(),
+		routingInfo: options.routingInfo,
+		certificateRoot: options.certificateRoot
+	})
+	let buffered = Buffer.alloc(0)
+	let transportReady = false
+	return {
+		isNative: false,
+		encrypt: plaintext => Buffer.from(handler.encrypt(plaintext)),
+		decrypt: ciphertext => Buffer.from(handler.decrypt(ciphertext)),
+		authenticate: data => handler.authenticate(data),
+		mixIntoKey: data => handler.mixIntoKey(data),
+		processHandshake: (handshake, noiseKey) =>
+			Buffer.from(handler.processHandshake(handshake as Parameters<typeof handler.processHandshake>[0], noiseKey)),
+		finishInit: () => {
+			// The TS finishInit installs the transport state synchronously
+			// before its first await (the await only flushes frames that
+			// were buffered through decodeFrame, which this wrapper does
+			// not use), so not awaiting it is safe here.
+			void handler.finishInit()
+			transportReady = true
+		},
+		encodeFrame: data => Buffer.from(handler.encodeFrame(data)),
+		feedBytes: chunk => {
+			buffered = buffered.length === 0 ? Buffer.from(chunk) : Buffer.concat([buffered, chunk])
+			const frames: Buffer[] = []
+			while (buffered.length >= 3) {
+				const size = (buffered[0]! << 16) | (buffered[1]! << 8) | buffered[2]!
+				if (buffered.length < size + 3) {
+					break
+				}
+
+				const frame = buffered.subarray(3, size + 3)
+				buffered = buffered.subarray(size + 3)
+				frames.push(transportReady ? Buffer.from(handler.decrypt(frame)) : Buffer.from(frame))
+			}
+
+			return frames
+		},
+		destroy: () => {}
+	}
+}
+
+/**
+ * 7.0.2 certificate-chain verification through Rust when the noise
+ * module is enabled, else the TS verifier. Returns `true` on success
+ * and throws the verifier's exact error message on failure.
+ */
+export const verifyNoiseCertificateChainHybrid = (
+	certChain: Uint8Array,
+	serverStaticKey: Uint8Array,
+	root?: NoiseCertificateRoot
+): boolean => {
+	if (process.env.BAILEYS_HYBRID_NOISE === '1' && isNativeAvailable()) {
+		const native = loadNative()
+		if (native?.noiseVerifyCertChain) {
+			return native.noiseVerifyCertChain(
+				Buffer.from(certChain),
+				Buffer.from(serverStaticKey),
+				root ? Buffer.from(root.publicKey) : undefined,
+				root?.serial
+			)
+		}
+	}
+
+	verifyNoiseCertificateChain(certChain, serverStaticKey, root)
+	return true
 }

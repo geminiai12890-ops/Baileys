@@ -41,19 +41,6 @@ type CResult<T> = Result<T, String>;
 // Flat (WBF1) representation
 // ---------------------------------------------------------------------------
 
-enum Content {
-    None,
-    Str(String),
-    Bytes(Vec<u8>),
-    Children(Vec<FlatNode>),
-}
-
-struct FlatNode {
-    tag: String,
-    attrs: Vec<(String, String)>,
-    content: Content,
-}
-
 struct FlatReader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -79,40 +66,6 @@ impl<'a> FlatReader<'a> {
         let s = &self.buf[self.pos..self.pos + n];
         self.pos += n;
         Ok(s)
-    }
-    fn string(&mut self) -> CResult<String> {
-        let n = self.u32be()? as usize;
-        let b = self.bytes(n)?;
-        String::from_utf8(b.to_vec()).map_err(|_| "INVALID_FLAT: string is not utf8".to_string())
-    }
-    fn node(&mut self) -> CResult<FlatNode> {
-        let kind = self.u8()?;
-        let tag = self.string()?;
-        let attr_count = self.u32be()? as usize;
-        let mut attrs = Vec::with_capacity(attr_count.min(1 << 16));
-        for _ in 0..attr_count {
-            let k = self.string()?;
-            let v = self.string()?;
-            attrs.push((k, v));
-        }
-        let content = match kind {
-            0 => Content::None,
-            1 => Content::Str(self.string()?),
-            2 => {
-                let n = self.u32be()? as usize;
-                Content::Bytes(self.bytes(n)?.to_vec())
-            }
-            3 => {
-                let count = self.u32be()? as usize;
-                let mut children = Vec::with_capacity(count.min(1 << 16));
-                for _ in 0..count {
-                    children.push(self.node()?);
-                }
-                Content::Children(children)
-            }
-            _ => return Err(format!("INVALID_FLAT: unknown content kind {kind}")),
-        };
-        Ok(FlatNode { tag, attrs, content })
     }
 }
 
@@ -167,35 +120,6 @@ fn write_flat_string(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn write_flat_node(out: &mut Vec<u8>, node: &FlatNode) {
-    let kind = match &node.content {
-        Content::None => 0,
-        Content::Str(_) => 1,
-        Content::Bytes(_) => 2,
-        Content::Children(_) => 3,
-    };
-    out.push(kind);
-    write_flat_string(out, &node.tag);
-    out.extend_from_slice(&(node.attrs.len() as u32).to_be_bytes());
-    for (k, v) in &node.attrs {
-        write_flat_string(out, k);
-        write_flat_string(out, v);
-    }
-    match &node.content {
-        Content::None => {}
-        Content::Str(s) => write_flat_string(out, s),
-        Content::Bytes(b) => {
-            out.extend_from_slice(&(b.len() as u32).to_be_bytes());
-            out.extend_from_slice(b);
-        }
-        Content::Children(children) => {
-            out.extend_from_slice(&(children.len() as u32).to_be_bytes());
-            for child in children {
-                write_flat_node(out, child);
-            }
-        }
-    }
-}
 
 // Borrowed view of a flat node for the ENCODE path only: strings stay as
 // byte slices of the input buffer (zero String allocations per stanza).

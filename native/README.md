@@ -15,6 +15,44 @@ to `native/index.node`, where `src/Hybrid/bridge.ts` loads it).
   `src/tokens.rs`, **generated** from the TS constants (DICT_VERSION 3)
   by `node native/gen-tokens.mjs` after `npm run build` — never
   hand-edit them.
+- R-2 (`src/noise.rs`): Noise_XX_25519_AESGCM_SHA256 handshake +
+  3-byte length framing, a faithful port of
+  `src/Utils/noise-handler.ts`. State lives inside the
+  `ConnectionCore` (design rule B2). Gated in TS by
+  `BAILEYS_HYBRID_NOISE=1` (`makeNoiseHandlerHybrid` /
+  `verifyNoiseCertificateChainHybrid` in the bridge), default off,
+  pure-TS fallback; no socket call sites rewired yet. Proven by
+  `native/noise-interop.test.mjs` (certificate parity with 7.0.2's
+  verifier incl. error strings, byte-identical handshake output vs
+  the TS handler, transport interop both directions through a
+  mirrored mock server, chunk splits at every byte position).
+
+## R-2 rulings worth knowing
+
+- **Certificate verification is full-chain, 7.0.2 semantics**:
+  intermediate must name the root as issuer and be signature-valid
+  under the root key; leaf must name the intermediate and be valid
+  under its key; leaf key must equal the handshake's server static
+  key. The root defaults to WhatsApp's pinned `WA_CERT_DETAILS`;
+  `noiseCertificateRoot` (root public key + optional serial) is the
+  supported override for mock/test servers. There is deliberately
+  no expiry/validity-window check — 7.0.2 performs none.
+- **The signature scheme is not textbook XEdDSA.** libsignal's
+  `Curve.verify` (curve25519-js, a ref10 `crypto_sign` port) clamps
+  the raw Curve25519 private key into an Ed25519 scalar and smuggles
+  the Edwards point's sign bit in the top bit of the signature's
+  last byte. Verification restores the sign from `signature[63]`,
+  masks it out of S, and checks the plain Ed25519 equation. A
+  sign-0-only XEdDSA verifier rejects ~half of valid signatures
+  (measured); see `xeddsa_verify` in `src/noise.rs`.
+- **Inbound buffering is capped** (`MAX_BUFFERED_BYTES` = one maximal
+  3-byte-length frame + 64 KiB): the TS handler buffers without a
+  cap. Overshoot returns `NOISE_FRAME_TOO_LARGE` and clears the
+  buffer (the connection ends; the process never crashes). This is
+  the one deliberate behavioural divergence from the TS handler, per
+  the design's R-2 maximum-frame requirement.
+- **No key material is logged** anywhere in the noise path, and
+  error strings never contain key bytes (§11).
 
 ## WBF1 flat format (one crossing per stanza, design rule B1)
 

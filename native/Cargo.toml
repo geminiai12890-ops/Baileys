@@ -11,6 +11,13 @@ crate-type = ["cdylib"]
 [dependencies]
 napi = { version = "2", default-features = false, features = ["napi8"] }
 napi-derive = "2"
+# R-2 (Noise): established crates for the primitives — no hand-rolled crypto.
+aes-gcm = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+curve25519-dalek = "4"
 
 [build-dependencies]
 napi-build = "2"
