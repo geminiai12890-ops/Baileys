@@ -167,9 +167,96 @@ return-path leak hunt; E0499 borrow fixes), verification-before-completion
   **505/505 tests, 36/36 suites** ✓ (the deliberate-panic stderr line
   during the run is the Task 1 smoke export, cosmetic as before).
 
+## Phase 2 tidy-up — R-1 size threshold + decode ruling
+
+Skills: executing-plans (tidy-up completed before R-2 starts, per Jev's
+standing rule), test-driven-development (routing test written first,
+watched failing on the missing stats/test-hook exports; one test bug
+found and fixed during GREEN — the TS decoder is async and the test
+initially compared against an un-awaited Promise), systematic-debugging
+(the flatten-first threshold regression, root-caused by micro-benchmark
+before fixing), verification-before-completion (all numbers below are
+fresh runs in this session).
+
+- **Crossover measurement** (`bench/codec-bench-crossover.mjs`, new;
+  TS and bridge measured in the same process per workload, median of
+  3, 800 ms runs; flat = flattened WBF1 bytes):
+
+  | Workload | Encoded B | Flat B | Bridge/TS encode |
+  |---|---:|---:|---:|
+  | ack | 29 | 113 | 0.37x |
+  | text-1to1 | 245 | 349 | 0.80x |
+  | fanout-1 | 284 | 434 | 0.98x |
+  | payload-512 | 551 | 653 | 1.41x |
+  | fanout-2 | 529 | 753 | 1.35x |
+  | fanout-4 | 1,019 | 1,391 | 1.54x |
+  | fanout-8 | 1,999 | 2,667 | 1.89x |
+  | fanout-16 | 3,959 | 5,219 | 2.24x |
+  | fanout-32 | 7,879 | 10,323 | 2.65x |
+  | fanout-64 | 15,719 | 20,531 | 3.47x |
+  | payload-16384 | 16,423 | 16,525 | up to 12.9x (noisy) |
+
+  The bands separate cleanly: every workload below 512 flat bytes
+  loses or ties, every workload at/above 653 flat bytes wins by
+  >= 1.35x. **Chosen threshold: 512 estimated flat bytes**, overridable
+  via `BAILEYS_HYBRID_CODEC_MIN_BYTES`.
+- **Decision cost matters (systematic debugging):** the first
+  implementation flattened the node to learn its size, then encoded —
+  small stanzas paid flatten (~11 us for an ack, micro-measured) + TS
+  encode and got *slower* (ack ~101k vs 181k ops/s). The decision now
+  uses `estimatedFlatLength`: a summation walk over string lengths
+  (UTF-16 length == UTF-8 bytes for the ASCII that dominates tags,
+  keys and JIDs; non-ASCII underestimates, which can only misroute a
+  borderline node to TS — a perf miss, never a correctness issue,
+  since both paths are parity-identical). The flag check on the hot
+  path also reads `process.env.BAILEYS_HYBRID_CODEC` directly instead
+  of building the flag name per call through `isHybridEnabled`.
+- **Final thresholded ratios** (same crossover bench, final build):
+  ack 0.83x, text-1to1 0.87x, fanout-1 0.93x, fanout-2 1.15x,
+  fanout-4 1.48x, fanout-8 1.74x, fanout-16 2.06x, fanout-32 1.84x,
+  fanout-64 3.11x, payload-512 1.14x, payload-1024 1.70x,
+  payload-2048 2.40x, payload-4096 3.37x, payload-8192 5.13x,
+  payload-16384 2.97x. Honest residue: the sub-threshold workloads no
+  longer pay codec work, but they still pay the ~1 us per-call
+  decision overhead (env read + native check + estimate walk + stats)
+  against a 5–16 us TS encode, so the 29-byte ack sits at 0.83x and
+  text-1to1 at 0.87x rather than exactly 1.00x; run-to-run variance on
+  this shared-CPU box is roughly +/-10%. Every realistic message
+  stanza from fanout-2 up now wins through the bridge.
+- **Decode ruling:** `decodeBinaryNodeHybrid` no longer routes
+  through the bridge at all — it always uses the TS codec (documented
+  in the bridge and `native/README.md`). Rationale, unchanged from
+  Phase 2 evidence: native-only decode is on par with TS (8,220 vs
+  7,929 ops/s on fanout-64); the loss is the WBF1 flat transit's
+  second tree walk, not the Rust. The native decoder stays exported
+  for the parity harness.
+- **Routing observability:** the bridge now exports
+  `getCodecRoutingStats` / `resetCodecRoutingStats` (rustEncode,
+  tsEncode, tsDecode, nativeFallbacks) and a test-only
+  `__setEncodeNodeStanzaForTesting` hook, following the Task 1
+  `__testNativePanic` precedent.
+- **Verification (fresh):** `node native/codec-routing.test.mjs` →
+  all assertions passed (small → TS, large → Rust, decode always TS,
+  env override both directions, injected native error → byte-identical
+  TS fallback, flag off → TS). Parity: **243/243** fixtures still
+  pass. Smoke test: all assertions passed. Full jest: one run gave
+  503/505 with exactly the 2 pre-existing link-preview failures from
+  the Phase 0 baseline, and a repeat run gave **505/505, 36/36
+  suites** — those 2 tests are environment-flaky (DNS/fetch), as
+  already recorded in Phase 0/1; no existing source files were
+  modified by this tidy-up. `bench/codec-bench-rust.mjs` with the
+  threshold active: fanout-64 encode 3,112 ops/s in one run (3.06x
+  baseline) and decode now measures the TS path (7,730 ops/s on
+  fanout-64, ~baseline). Note: that bench process's RSS climbed to
+  ~785–885 MB end-of-run in both tidy-up runs — a bench-process
+  footprint under back-to-back decode loops (allocator/GC high-water,
+  the same class ruled on in Phase 2), not a per-account figure; the
+  Task 0 baseline process ended at 164 MB on its lighter loop mix.
+
 ## Not done / next
 
 - No push performed (main agent pushes via GitHub API after review).
-- Next per design: R-2 Noise + framing in Rust — noting the Phase 2
-  lesson that per-stanza fixed bridge overhead dominates small inputs,
-  and the open follow-up of a size threshold for the codec flag.
+- R-1 is now fully tidied: parity 100%, encode wins where it should,
+  decode honestly stays TS. Next per design: R-2 Noise + framing in
+  Rust — noting the Phase 2 lesson that per-stanza fixed bridge
+  overhead dominates small inputs.

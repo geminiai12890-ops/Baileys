@@ -48,6 +48,24 @@ inflating decoder.
   (`encodeBinaryNodeHybrid` / `decodeBinaryNodeHybrid` in the bridge),
   default off, with pure-TS fallback on any native error. Existing
   `src/WABinary` call sites are not rewired yet.
+- **Encode is size-gated (R-1 tidy-up).** Through the bridge, Rust
+  encode only wins above a measured crossover: workloads under ~500
+  flattened (WBF1) bytes lose to TS (ack 0.37x, text-1to1 0.80x,
+  fanout-1 0.98x), everything at/above 653 flat bytes wins by at least
+  1.35x (`bench/codec-bench-crossover.mjs`). The bridge therefore
+  routes encode to Rust only when the estimated flattened length is
+  >= 512 bytes (`BAILEYS_HYBRID_CODEC_MIN_BYTES` overrides, compared
+  against the estimate). The estimate is a summation walk using string
+  lengths — no flattening happens before the decision.
+- **Decode is NOT routed through the bridge.** Native-only decode is
+  on par with TS (8,220 vs 7,929 ops/s on fanout-64), but the WBF1
+  flat transit forces a second tree walk (`unflattenNode`) that made
+  bridge decode slower than TS at every measured size (0.23–0.39x).
+  `decodeBinaryNodeHybrid` therefore always uses the TS codec until
+  that transit cost is solved; `decodeNodeStanza` remains exported for
+  the parity harness only.
 - Verify with `node native/codec-parity.test.mjs` (byte parity vs the
-  TS codec, 243 fixtures) and `node bench/codec-bench-rust.mjs`
-  (same methodology as `bench/BASELINE.md`).
+  TS codec, 243 fixtures), `node native/codec-routing.test.mjs`
+  (threshold routing, env override, native-error fallback) and
+  `node bench/codec-bench-rust.mjs` (same methodology as
+  `bench/BASELINE.md`).

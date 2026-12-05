@@ -238,41 +238,140 @@ export const unflattenNode = (buf: Buffer): BinaryNode => {
 }
 
 /**
- * Encode a node through Rust when `BAILEYS_HYBRID_CODEC=1`, falling back
- * to the pure-TS codec when the module is off, the native addon is
- * missing, or the native call fails for any reason.
+ * Encode crossover, measured in the R-1 tidy-up (bench/codec-bench-
+ * crossover.mjs, median of 3, same methodology as Task 0): below ~500
+ * flattened WBF1 bytes the fixed bridge cost (flatten + napi crossing)
+ * outweighs the Rust codec — ack (113 flat B) ran at 0.37x TS, text-1to1
+ * (349 flat B) at 0.80x, fanout-1 (434 flat B) at 0.98x. Every measured
+ * workload at or above 653 flat bytes won by at least 1.35x. The default
+ * threshold sits between those bands, at 512 flat bytes; override with
+ * `BAILEYS_HYBRID_CODEC_MIN_BYTES` (compared against the estimated
+ * flattened length from `estimatedFlatLength` — the encoded size itself
+ * would require running the TS encoder first, defeating the decision).
+ */
+export const DEFAULT_CODEC_MIN_BYTES = 512
+
+export const getCodecMinBytes = (): number => {
+	const raw = process.env.BAILEYS_HYBRID_CODEC_MIN_BYTES
+	if (raw === undefined) {
+		return DEFAULT_CODEC_MIN_BYTES
+	}
+
+	const parsed = Number.parseInt(raw, 10)
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_CODEC_MIN_BYTES
+}
+
+export type CodecRoutingStats = {
+	rustEncode: number
+	tsEncode: number
+	tsDecode: number
+	nativeFallbacks: number
+}
+
+const codecStats: CodecRoutingStats = { rustEncode: 0, tsEncode: 0, tsDecode: 0, nativeFallbacks: 0 }
+
+export const getCodecRoutingStats = (): CodecRoutingStats => ({ ...codecStats })
+
+export const resetCodecRoutingStats = (): void => {
+	codecStats.rustEncode = 0
+	codecStats.tsEncode = 0
+	codecStats.tsDecode = 0
+	codecStats.nativeFallbacks = 0
+}
+
+type EncodeNodeStanzaFn = (flat: Buffer) => Buffer
+
+let encodeOverrideForTesting: EncodeNodeStanzaFn | null = null
+
+/** Test-only: replace the native encode entry point (e.g. with a throwing stub to prove the TS fallback). Pass `null` to restore. */
+export const __setEncodeNodeStanzaForTesting = (fn: EncodeNodeStanzaFn | null): void => {
+	encodeOverrideForTesting = fn
+}
+
+/**
+ * Estimated WBF1 flattened length of a node tree, computed by summation
+ * only (no buffer writes, no copies, no per-string allocation). The
+ * routing decision must not flatten first: the first threshold
+ * implementation did, and small stanzas then paid flatten + TS encode
+ * (ack dropped to ~101k ops/s vs 181k pure TS). String sizes use the
+ * UTF-16 length, which equals the UTF-8 byte length for the ASCII that
+ * dominates stanza tags, attr keys and JIDs; for non-ASCII strings it
+ * underestimates, which can only route a borderline node to the TS
+ * codec — a performance miss, never a correctness issue, since both
+ * paths produce identical bytes (parity-proven).
+ */
+const estimatedFlatLength = (node: BinaryNode): number => {
+	const nodeLen = (n: BinaryNode): number => {
+		let len = 1 + 4 + n.tag.length + 4
+		const attrs = n.attrs || {}
+		for (const k in attrs) {
+			const v = attrs[k]
+			if (typeof v === 'string') {
+				len += 8 + k.length + v.length
+			}
+		}
+
+		const content = n.content
+		if (typeof content === 'string') {
+			len += 4 + content.length
+		} else if (content instanceof Uint8Array) {
+			len += 4 + content.length
+		} else if (Array.isArray(content)) {
+			len += 4
+			for (const child of content) {
+				len += nodeLen(child)
+			}
+		}
+
+		return len
+	}
+
+	return FLAT_MAGIC.length + nodeLen(node)
+}
+
+/**
+ * Encode a node through Rust when `BAILEYS_HYBRID_CODEC=1` AND the
+ * node's flattened length is at least `getCodecMinBytes()` bytes,
+ * falling back to the pure-TS codec when the module is off, the node
+ * is below the threshold, the native addon is missing, or the native
+ * call fails for any reason.
  */
 export const encodeBinaryNodeHybrid = (node: BinaryNode): Buffer => {
-	if (isHybridEnabled('codec')) {
+	// Hot path: read the flag directly instead of going through
+	// isHybridEnabled('codec'), whose per-call string building
+	// (`BAILEYS_HYBRID_${module.toUpperCase()}`) costs measurable time
+	// on tiny stanzas. Semantics are identical.
+	if (process.env.BAILEYS_HYBRID_CODEC === '1' && isNativeAvailable()) {
 		const native = loadNative()
-		if (native?.encodeNodeStanza) {
+		const encodeFn = encodeOverrideForTesting ?? native?.encodeNodeStanza
+		if (encodeFn) {
 			try {
-				return Buffer.from(native.encodeNodeStanza(flattenNode(node)))
+				if (estimatedFlatLength(node) >= getCodecMinBytes()) {
+					const out = Buffer.from(encodeFn(flattenNode(node)))
+					codecStats.rustEncode++
+					return out
+				}
 			} catch {
+				codecStats.nativeFallbacks++
 				// fall through to the TS codec
 			}
 		}
 	}
 
+	codecStats.tsEncode++
 	return encodeBinaryNode(node)
 }
 
 /**
- * Decode a stanza through Rust when `BAILEYS_HYBRID_CODEC=1`, with the
- * same fallback rules as `encodeBinaryNodeHybrid` (the Rust decoder
- * rejects compressed frames, which the TS decoder inflates).
+ * Decode is deliberately NOT routed through the bridge (R-1 tidy-up
+ * ruling): native-only decode is on par with TS (8,220 vs 7,929 ops/s
+ * on fanout-64), but the WBF1 flat transit forces a second tree walk in
+ * `unflattenNode`, which made bridge decode slower than TS at every
+ * measured size (0.23–0.39x). Decode stays on the TS codec until that
+ * transit cost is solved; the native decoder remains available for the
+ * parity harness.
  */
 export const decodeBinaryNodeHybrid = async (stanza: Buffer): Promise<BinaryNode> => {
-	if (isHybridEnabled('codec')) {
-		const native = loadNative()
-		if (native?.decodeNodeStanza) {
-			try {
-				return unflattenNode(Buffer.from(native.decodeNodeStanza(stanza)))
-			} catch {
-				// fall through to the TS codec
-			}
-		}
-	}
-
+	codecStats.tsDecode++
 	return decodeBinaryNode(stanza)
 }
