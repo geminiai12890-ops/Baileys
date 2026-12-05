@@ -1163,9 +1163,190 @@ account (Phase 0 note stands); all fixtures are synthetic by
 construction. Nothing else outstanding: flag default-off, no call
 sites rewired.
 
+## Phase 8 — R-7 app-state sync engine in Rust
+
+Status: complete (TDD: harness written first, watched failing on the
+missing bridge exports; then the Rust engine + bridge section to
+green; an O(n^2) found by the bench fixed in-phase; full fresh
+verification below).
+
+Skills applied: executing-plans, test-driven-development (harness
+first, RED confirmed), systematic-debugging (the mutation-map fold,
+the missing patch-version fixture fault, the value-MAC/patch-MAC
+tamper interaction, and the O(n^2) LTHash map — each root-caused
+before any fix), verification-before-completion (fresh full suite
+below).
+
+Scope: the decode side of app-state sync — the per-collection
+(critical_block, critical_unblock_low, regular, regular_high,
+regular_low) patch/snapshot application that `decodePatches` /
+`decodeSyncdSnapshot` perform: key expansion, LTHash128
+add/subtract of index MACs, value/index/patch/snapshot MAC
+verification, AES-256-CBC record decryption, mutation extraction,
+and the new version + state hash. No call sites rewired;
+`chat-utils.ts` / `chats.ts` untouched. Outgoing patch *encoding*
+(encodeSyncdPatch, design's Op.AppStateEncodePatch) is not part of
+this phase's brief and remains TS — noted as a shortcoming below.
+
+What was built:
+
+- `native/src/appstate.rs`: a stateless engine behind two one-shot
+  into-pattern ops (`appStatePatchInto/Size`,
+  `appStateSnapshotInto/Size`). One ASF1 frame crosses per patch or
+  snapshot (B1): collection name, validate/collect options, the
+  caller's LTHashState, every app-state key the patch may reference
+  (keyId -> keyData, supplied per operation — no new key store; the
+  TS store remains the source of truth, §12), and the Syncd wire
+  bytes. Nothing is retained in Rust between calls, so there is no
+  un-acked Rust-side state: the returned state is the write-back,
+  and it becomes durable only when the caller persists it through
+  the TS store (the R-4 batch discipline, restated for a stateless
+  op). SyncdPatch/SyncdSnapshot/SyncdMutation/SyncdRecord and the
+  SyncActionData index are decoded with a small local wire reader
+  (R-6 style); the R-3 schema already covers these types but its
+  flat-object format is the wrong shape for a processing engine,
+  and mutations leave as decrypted SyncActionData *wire bytes* that
+  the bridge decodes with protobufjs (the R-6 precedent), so the
+  object-level result is protobufjs-shaped by construction.
+- Failure semantics reproduced from chat-utils.ts line for line,
+  and surfaced as a structured result (status + resyncRequired),
+  never an exception and never a silent acceptance:
+  value-MAC mismatch -> that record skipped; patch-MAC mismatch ->
+  nothing applied, version advanced, hash/map untouched,
+  resyncRequired; index-MAC mismatch -> patch aborted, mutations
+  emitted before the bad record returned, LTHash result discarded,
+  resyncRequired; post-apply snapshot-MAC mismatch -> new state
+  kept, resyncRequired (TS: warn + stop the collection);
+  snapshot-MAC mismatch -> computed partial state returned with
+  snapshotMacValid=false and resyncRequired (TS decodeSyncdSnapshot
+  warns and continues with the partial state; the bridge makes the
+  signal unmissable per the phase brief while still returning the
+  state TS would keep); missing key -> status 'missing-key',
+  resyncRequired=false, no state (TS throws isMissingKey and the
+  collection is parked, not resynced); malformed wire/records ->
+  status 'malformed', resyncRequired, no process crash
+  (GHSA-mpch-h3qj-2v56 class). No key material in any error or
+  result surface (asserted in the harness).
+- Bridge (`applyAppStatePatchHybrid` /
+  `applyAppStateSnapshotHybrid` + routing stats in
+  `src/Hybrid/bridge.ts`), gated by `BAILEYS_HYBRID_APPSTATE=1`,
+  default off, null -> TS fallback.
+
+Library evaluation (Jev's rule — one genuine candidate):
+**wacore-appstate =0.7.0** (MIT, the design's named crate for this
+module, same pinned family as R-4's wacore-libsignal) was spiked:
+it compiles and its `keys.rs`/`lthash.rs` are exactly the two
+primitives needed. It was NOT adopted: the crate drags the
+waproto/buffa codegen tree (a ~5-minute compile on this VM for the
+spike alone, and the spike build exhausted the 512 MiB /tmp —
+root-caused to tmpfs size, not the crate) to provide two primitives
+whose complete definitions (read from the crate source during the
+spike) fit in ~100 lines and were verified byte-for-byte against
+the project's own WASM exports from Node *before* implementation:
+expansion = HKDF-SHA256 (no salt, info "WhatsApp Mutation Keys",
+160 B, split 5x32); LTHash = per-element HKDF-SHA256 (info
+"WhatsApp Patch Integrity", 128 B) with wrapping LE-u16 pointwise
+subtract-then-add. Both are implemented in appstate.rs on the
+hkdf/sha2/hmac crates already in the tree; parity is then proven
+end-to-end against the TS pipeline, which itself runs the WASM
+builds of the same algorithms. No crate was added in this phase.
+
+Equivalence (`native/appstate-parity.test.mjs`, **91 checks**, all
+passing): fixtures built through the TS pipeline itself —
+encodeSyncdPatch chains (SET/REMOVE, five collections) combined
+into multi-mutation patches with harness-computed patch MACs, and
+a real snapshot assembled from a chain (its mac is the chain's
+final snapshotMac). Covered: flag-off null contract; snapshot apply
+(state + mutations identical to decodeSyncdSnapshot); sequential
+and combined patch application identical to decodePatches at every
+step; tampered patch MAC; tampered index MAC (partial mutations
+kept, state untouched); tampered ciphertext (record skipped,
+post-apply snapshot-MAC mismatch); tampered snapshot MAC (partial
+state kept, resync signalled); patch applied against the wrong base
+state (diverged state identical to TS, mismatch flagged); missing
+key (TS isMissingKey throw <-> bridge 'missing-key'); all five
+collection names, incl. a patch replayed under the wrong name
+(patch MAC binds the name); the REMOVE flow incl. REMOVE of a
+never-present index; validateMacs=false; collectMutations=false;
+truncated and garbage wire (structured 'malformed', no crash); a
+3000-mutation patch (state + all mutations identical); routing
+stats; no key material in the result surface.
+
+Three fixture-side root causes found by systematic debugging (the
+engine was right each time; the harness now documents all three):
+(1) TS surfaces mutations through ChatMutationMap — last write per
+index wins — so the equivalence relation folds the bridge's
+ordered emission list through the same map before comparing (the
+list is the stronger surface; a streaming caller sees overwrites
+too, as TS's onMutation does). (2) encodeSyncdPatch does not stamp
+patch.version (the stanza layer does), so fixtures must stamp it —
+an unstamped patch crashes TS's own decodePatches. (3) Flipping a
+record's value MAC also breaks the patch MAC (which covers the
+value MACs), so the value-MAC-skip path is only reachable by
+tampering with the ciphertext — the fixture does that, and the
+distinction is recorded in the harness.
+
+One genuine TS quirk preserved, not fixed: encodeSyncdPatch
+re-adds a REMOVE'd index to its own state map after the LTHash mix,
+so a patch chained onto an encoder-produced state can carry a
+snapshotMac that no decoder reproduces. Both decoders agree with
+each other on such a patch and both flag the mismatch; the harness
+asserts exactly that, using an independent Node-crypto HMAC oracle
+for TS's post-apply check (which decodePatches itself only logs).
+
+Bench (`bench/appstate-bench.mjs`, median-of-3, two runs in
+agreement): patch apply — 10 mutations: TS 1.0–1.2 ms vs Rust
+0.3–0.7 ms (1.75–3.0x); 500: 17–20 ms vs 14–18 ms (1.1–1.35x);
+3000: 89–98 ms vs 77–81 ms (1.15–1.2x). Snapshot apply tracks the
+same shape (up to 4.4x at 10 records, 1.15–1.2x at 3000). The first
+bench run exposed a real defect: the LTHash index map was a Vec
+with a linear scan per record — O(n^2) — putting the 3000-mutation
+patch at 0.82x; a hash index (insertion order preserved, tombstoned
+removals) fixed it in-phase and parity stayed 91/91. The remaining
+large-patch margin is modest because both sides pay per-record
+AES + two HMAC-SHA512/256 + an HKDF-128 expansion, and the bridge
+additionally pays the ASF1/JSON transit and a protobufjs
+SyncActionData decode per mutation on the TS side; the structural
+win (verification and LTHash off the event loop's JS, one crossing
+per patch) is the design's point, not a large multiple.
+
+Verification (fresh, this phase): appstate parity **91/91**;
+history parity **26/26**; codec parity **243/243** + codec routing;
+noise interop **all passed**; proto parity **620/620** + proto
+routing; signal interop **19/19** + signal state **4/4**; media
+parity **10 groups**; Task 1 smoke **all passed**; cargo release
+build **zero warnings**; `npm run build` exit 0; full jest
+**505/505 tests, 36/36 suites**. (Invocation note, same class as
+the Phase 6 log: media-parity and signal-state must be run with
+their module flags UNSET — they assert the flag-off contract
+first; my verification loop initially exported every flag and
+both failed their first assertion, which was the harness contract,
+not a regression. Re-run per their headers, both green.)
+
+Shortcomings named, not hidden: (1) Outgoing patch encoding
+(encodeSyncdPatch / the design's Op.AppStateEncodePatch) is not
+ported — this phase's brief scoped the decode/apply engine; the
+encode path is one mutation per patch and comparatively cheap, and
+it shares every primitive proven here if a later phase picks it
+up. (2) The SyncActionData nested-message framing is validated at
+the top level in Rust; a mutation whose SyncActionData has
+malformed *nested* framing surfaces as a protobufjs throw on the
+TS side of the bridge rather than as a 'malformed' status (the
+wire bytes are returned verbatim, so the failure is still loud,
+never silent). (3) externalMutations are the caller's to merge
+before the op, exactly as decodePatches expects after its download
+step; the Rust op ignores the field, as documented in the bridge.
+(4) Real app-state sync remains unmeasurable without a live
+account; all fixtures are synthetic by construction (built through
+the TS pipeline itself). Nothing else outstanding: flag
+default-off, no call sites rewired.
+
 ## Not done / next
 
 - No push performed (main agent pushes via GitHub API after review).
-- Phase 7 / R-6 is complete: streaming history-sync processing in
-  Rust with bounded batches and backpressure, equivalence-proven
-  against the TS pipeline. Next per design: R-7 app-state sync.
+- Phase 8 / R-7 is complete: app-state sync engine (LTHash + MAC
+  verification + patch/snapshot application) in Rust,
+  equivalence-proven against the TS pipeline. Remaining per
+  design: R-8 compression utilities (bundled with this phase in
+  the design's phase table, but a separate module brief), then
+  Phase 9 load/leak testing and Phase 10 rollout.

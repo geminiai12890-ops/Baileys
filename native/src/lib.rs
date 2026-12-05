@@ -6,6 +6,7 @@
 //!   as a structured error (`PANIC: <message>`), never propagated into Node.
 //! - Errors are codes, not panics: `CORE_NOT_FOUND`, `PANIC`.
 
+mod appstate;
 mod codec;
 mod history;
 mod media;
@@ -1103,5 +1104,58 @@ pub fn history_session_destroy(id: BigInt, session: BigInt) -> Result<bool> {
                 "CORE_NOT_FOUND: no live core with id {id}"
             ))),
         }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// R-7: app-state sync engine. Stateless one-shot ops in the ASF1 frame
+// (see appstate.rs): a whole SyncdPatch / SyncdSnapshot plus the
+// caller's LTHashState and the app-state keys cross once (B1), and the
+// verified result — status, resync signal, new state, mutations —
+// crosses back once. Pure functions of their input, so the size
+// query may re-run them (into-pattern). Verification outcomes are
+// DATA in the result envelope, never errors; only framing/programmer
+// errors throw (APPSTATE_BAD_INPUT).
+// ---------------------------------------------------------------------------
+
+#[napi]
+pub fn app_state_patch_into(input: Buffer, out: Buffer) -> Result<u32> {
+    guard(move || {
+        let envelope = appstate::run_patch(&input).map_err(Error::from_reason)?;
+        if out.len() < envelope.len() {
+            return Ok(0);
+        }
+        let mut out = out;
+        out[..envelope.len()].copy_from_slice(&envelope);
+        Ok(envelope.len() as u32)
+    })
+}
+
+#[napi]
+pub fn app_state_patch_size(input: Buffer) -> Result<u32> {
+    guard(move || {
+        let envelope = appstate::run_patch(&input).map_err(Error::from_reason)?;
+        Ok(envelope.len() as u32)
+    })
+}
+
+#[napi]
+pub fn app_state_snapshot_into(input: Buffer, out: Buffer) -> Result<u32> {
+    guard(move || {
+        let envelope = appstate::run_snapshot(&input).map_err(Error::from_reason)?;
+        if out.len() < envelope.len() {
+            return Ok(0);
+        }
+        let mut out = out;
+        out[..envelope.len()].copy_from_slice(&envelope);
+        Ok(envelope.len() as u32)
+    })
+}
+
+#[napi]
+pub fn app_state_snapshot_size(input: Buffer) -> Result<u32> {
+    guard(move || {
+        let envelope = appstate::run_snapshot(&input).map_err(Error::from_reason)?;
+        Ok(envelope.len() as u32)
     })
 }

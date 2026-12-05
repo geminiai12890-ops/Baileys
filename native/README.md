@@ -82,6 +82,67 @@ to `native/index.node`, where `src/Hybrid/bridge.ts` loads it).
   through WAProto + zlib, batch caps, the full error taxonomy) and
   benched by `bench/history-bench.mjs`.
 
+- R-7 (`src/appstate.rs`): app-state sync engine — key expansion,
+  LTHash arithmetic, value/index/patch/snapshot MAC verification,
+  AES-256-CBC record decryption, and Syncd patch/snapshot
+  application reproducing `src/Utils/chat-utils.ts`
+  (decodeSyncdMutations / decodeSyncdPatch / decodePatches /
+  decodeSyncdSnapshot) semantics line for line. Stateless one-shot
+  ops in an ASF1 frame: name + options + the caller's LTHashState +
+  the app-state keys + the Syncd wire cross once, and the verified
+  result (status, resync signal, new state, mutations) crosses back
+  once. Gated in TS by `BAILEYS_HYBRID_APPSTATE=1`
+  (`applyAppStatePatchHybrid` / `applyAppStateSnapshotHybrid`),
+  default off, TS fallback; no call sites rewired. Proven by
+  `native/appstate-parity.test.mjs` (91 checks: fixtures built
+  through the TS pipeline itself — encodeSyncdPatch chains and real
+  snapshots — plus the full tamper taxonomy) and benched by
+  `bench/appstate-bench.mjs`.
+
+## R-7 rulings worth knowing
+
+- **Verification outcomes are data, never exceptions.** The result
+  envelope carries a `status` (`applied`,
+  `applied-snapshot-mac-mismatch`, `patch-mac-invalid`,
+  `index-mac-invalid`, `snapshot-mac-invalid`, `missing-key`,
+  `malformed`) and an explicit `resyncRequired` flag. A MAC/LTHash
+  failure cannot be silently accepted, and — unlike TS, where the
+  same outcomes are a thrown Boom here, a swallowed log line there
+  and a warn-only comparison in a third place — every one of them is
+  visible in one field. The per-status state/mutation payloads mirror
+  exactly what the TS code is left holding (e.g. patch-MAC failure:
+  version advanced, hash/map untouched, no mutations; index-MAC
+  failure: mutations emitted before the bad record are returned,
+  LTHash result discarded).
+- **`missing-key` is not a resync.** TS throws an `isMissingKey`
+  Boom and the chats layer parks the collection until the key
+  arrives; the bridge returns `status: 'missing-key'` with
+  `resyncRequired: false` and no state.
+- **`wacore-appstate` was evaluated and NOT adopted** (Jev's library
+  rule). It is the design's named crate for this module and the
+  spike compiled, but it drags the waproto/buffa codegen tree
+  (~5 min builds on this VM; its build also exhausted a 512 MiB
+  /tmp) to provide two primitives — key expansion and LTHash —
+  whose complete definitions fit in this file and were verified
+  byte-for-byte against the project's own WASM exports
+  (`expandAppStateKeys`, `LTHashAntiTampering`) before being
+  implemented on the hkdf/sha2/hmac crates already in the tree.
+  Parity is proven end-to-end against the TS pipeline, which runs
+  those same WASM implementations.
+- **The encoder-side REMOVE quirk is TS's, and it is preserved, not
+  "fixed".** `encodeSyncdPatch` re-adds a REMOVE'd index to its own
+  state map after the LTHash mix, so a patch chained on an
+  encoder-produced state can carry a snapshotMac no decoder
+  reproduces. Both decoders agree with each other on such patches
+  and both flag `applied-snapshot-mac-mismatch`; the parity harness
+  asserts exactly that (with an independent HMAC oracle for the
+  post-apply check) instead of papering over the fixture.
+- **Mutations are returned as the ordered emission list**, not
+  pre-folded into TS's ChatMutationMap. Folding the list by index
+  (last write wins) reproduces the map exactly; the list is the
+  stronger surface (a streaming caller sees overwritten mutations
+  too, as TS's onMutation callback does).
+
 ## R-6 rulings worth knowing
 
 - **Nothing whole is ever materialised.** Not the inflated blob

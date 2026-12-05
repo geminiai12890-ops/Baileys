@@ -4,7 +4,17 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { proto } from '../../WAProto/index.js'
 import { MEDIA_HKDF_KEY_MAPPING, type MediaType } from '../Defaults/index.js'
-import type { Chat, Contact, KeyPair, LIDMapping, NoiseCertificateRoot, WAMessage } from '../Types/index.js'
+import type {
+	Chat,
+	ChatMutation,
+	Contact,
+	KeyPair,
+	LIDMapping,
+	LTHashState,
+	NoiseCertificateRoot,
+	WAMessage,
+	WAPatchName
+} from '../Types/index.js'
 import type { ILogger } from '../Utils/logger.js'
 import { makeNoiseHandler, verifyNoiseCertificateChain } from '../Utils/noise-handler.js'
 import { type BinaryNode, decodeBinaryNode, encodeBinaryNode } from '../WABinary/index.js'
@@ -92,6 +102,10 @@ type NativeCoreBindings = {
 	historyStatus?: (id: bigint, session: bigint) => string
 	historyNextBatchInto?: (id: bigint, session: bigint, out: Buffer) => number
 	historySessionDestroy?: (id: bigint, session: bigint) => boolean
+	appStatePatchInto?: (input: Buffer, out: Buffer) => number
+	appStatePatchSize?: (input: Buffer) => number
+	appStateSnapshotInto?: (input: Buffer, out: Buffer) => number
+	appStateSnapshotSize?: (input: Buffer) => number
 }
 
 let cachedNative: NativeCoreBindings | null | undefined
@@ -2624,4 +2638,223 @@ export const processHistorySyncHybrid = async (
 	} finally {
 		native.destroyCore(coreId)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// R-7: app-state sync engine (LTHash + patch/snapshot MAC verification
+// + Syncd patch/snapshot application) in Rust.
+//
+// Gated by BAILEYS_HYBRID_APPSTATE=1 (default off); returns null when
+// the module is disabled so the caller keeps the TS pipeline
+// (decodePatches / decodeSyncdSnapshot in Utils/chat-utils). One ASF1
+// frame crosses per patch/snapshot (B1): collection name, validate /
+// collect options, the caller's LTHashState, every app-state key the
+// patch may reference (keyId -> keyData; keys are supplied per
+// operation, the store stays in TS per §12), and the Syncd wire bytes.
+//
+// Verification outcomes are DATA, not exceptions: the result carries
+// a status and an explicit resyncRequired signal, so a MAC or LTHash
+// failure can never be silently accepted. The status vocabulary
+// mirrors the TS failure semantics exactly (see native/src/appstate.rs
+// for the line-by-line mapping):
+//   applied                        patch/snapshot verified and applied
+//   applied-snapshot-mac-mismatch  applied, but the resulting LTHash
+//                                  does not match the patch's
+//                                  snapshotMac (TS: warn + stop the
+//                                  collection) — resyncRequired
+//   patch-mac-invalid              nothing applied; version advanced,
+//                                  hash/map untouched — resyncRequired
+//   index-mac-invalid              aborted mid-patch; mutations before
+//                                  the bad record are returned, state
+//                                  hash/map untouched — resyncRequired
+//   snapshot-mac-invalid           snapshot state computed but its MAC
+//                                  does not verify (TS keeps the
+//                                  partial state with a warning) —
+//                                  resyncRequired, state returned
+//   missing-key                    an app-state key was not supplied;
+//                                  TS throws isMissingKey and the
+//                                  chats layer parks the collection —
+//                                  NOT a resync, state is null
+//   malformed                      structurally broken patch/snapshot
+//                                  — resyncRequired
+// State write-back follows the R-4 discipline: the returned state is
+// the caller's to persist (TS store is the source of truth, §12);
+// nothing is retained in Rust between calls.
+// ---------------------------------------------------------------------------
+
+export type AppStateStatus =
+	| 'applied'
+	| 'applied-snapshot-mac-mismatch'
+	| 'patch-mac-invalid'
+	| 'index-mac-invalid'
+	| 'snapshot-mac-invalid'
+	| 'missing-key'
+	| 'malformed'
+
+export type AppStateKeyInput = {
+	keyId: Uint8Array
+	keyData: Uint8Array
+}
+
+export type AppStateOptions = {
+	/** Mirror of decodePatches/decodeSyncdSnapshot's validateMacs. Default true. */
+	validateMacs?: boolean
+	/** When false, mutations are processed but not returned (TS's no-op onMutation). Default true. */
+	collectMutations?: boolean
+}
+
+export type AppStateResultHybrid = {
+	status: AppStateStatus
+	resyncRequired: boolean
+	/** null when MAC validation was disabled. */
+	snapshotMacValid: boolean | null
+	/** null on missing-key and on wire-level malformed input. */
+	state: LTHashState | null
+	mutations: ChatMutation[]
+}
+
+export type AppStateRoutingStats = {
+	rustPatches: number
+	rustSnapshots: number
+	nullReturns: number
+	resyncs: number
+}
+
+const appStateStats: AppStateRoutingStats = { rustPatches: 0, rustSnapshots: 0, nullReturns: 0, resyncs: 0 }
+
+export const getAppStateRoutingStats = (): AppStateRoutingStats => ({ ...appStateStats })
+
+export const resetAppStateRoutingStats = (): void => {
+	appStateStats.rustPatches = 0
+	appStateStats.rustSnapshots = 0
+	appStateStats.nullReturns = 0
+	appStateStats.resyncs = 0
+}
+
+const appStateNative = (): NativeCoreBindings | null => {
+	if (process.env.BAILEYS_HYBRID_APPSTATE !== '1' || !isNativeAvailable()) {
+		return null
+	}
+
+	return loadNative()
+}
+
+const ASF1_MAGIC = Buffer.from('ASF1')
+
+type AppStateHeaderOut = {
+	status: AppStateStatus
+	resyncRequired: boolean
+	snapshotMacValid: boolean | null
+	state: { version: number; hash: string; indexValueMap: [string, string][] } | null
+	mutations: { indexJson: string; syncAction: string }[]
+}
+
+const runAppStateOp = (
+	intoFn: (input: Buffer, out: Buffer) => number,
+	sizeFn: (input: Buffer) => number,
+	header: object,
+	wire: Uint8Array
+): AppStateResultHybrid => {
+	const headerBytes = Buffer.from(JSON.stringify(header))
+	const input = Buffer.concat([ASF1_MAGIC, (() => { const b = Buffer.alloc(4); b.writeUInt32BE(headerBytes.length); return b })(), headerBytes, Buffer.from(wire)])
+	const out = callInto(intoFn, sizeFn, input, input.length + 1024)
+	const headerLen = out.readUInt32BE(0)
+	const parsed = JSON.parse(out.subarray(4, 4 + headerLen).toString()) as AppStateHeaderOut
+
+	const state: LTHashState | null = parsed.state
+		? {
+				version: parsed.state.version,
+				hash: Buffer.from(parsed.state.hash, 'base64'),
+				indexValueMap: Object.fromEntries(
+					parsed.state.indexValueMap.map(([k, v]) => [k, { valueMac: Buffer.from(v, 'base64') }])
+				)
+			}
+		: null
+
+	const mutations: ChatMutation[] = parsed.mutations.map(m => ({
+		syncAction: proto.SyncActionData.decode(Buffer.from(m.syncAction, 'base64')),
+		index: JSON.parse(m.indexJson)
+	}))
+
+	if (parsed.resyncRequired) {
+		appStateStats.resyncs++
+	}
+
+	return {
+		status: parsed.status,
+		resyncRequired: parsed.resyncRequired,
+		snapshotMacValid: parsed.snapshotMacValid,
+		state,
+		mutations
+	}
+}
+
+const appStateKeysHeader = (keys: AppStateKeyInput[]): [string, string][] =>
+	keys.map(k => [Buffer.from(k.keyId).toString('base64'), Buffer.from(k.keyData).toString('base64')])
+
+/**
+ * Apply one SyncdPatch through Rust: MAC verification, record
+ * decryption, LTHash update — the decodeSyncdPatch + decodePatches
+ * single-patch semantics. Returns null when the module is disabled.
+ * `patchWire` is the SyncdPatch protobuf encoding; externalMutations
+ * must already be merged by the caller, exactly as decodePatches
+ * expects after its download step.
+ */
+export const applyAppStatePatchHybrid = (
+	name: WAPatchName,
+	state: LTHashState,
+	patchWire: Uint8Array,
+	keys: AppStateKeyInput[],
+	options: AppStateOptions = {}
+): AppStateResultHybrid | null => {
+	const native = appStateNative()
+	if (!native?.appStatePatchInto || !native?.appStatePatchSize) {
+		appStateStats.nullReturns++
+		return null
+	}
+
+	const header = {
+		name,
+		validateMacs: options.validateMacs ?? true,
+		collectMutations: options.collectMutations ?? true,
+		state: {
+			version: state.version,
+			hash: Buffer.from(state.hash).toString('base64'),
+			indexValueMap: Object.entries(state.indexValueMap).map(
+				([k, v]) => [k, Buffer.from(v.valueMac as Uint8Array).toString('base64')] as [string, string]
+			)
+		},
+		keys: appStateKeysHeader(keys)
+	}
+	const result = runAppStateOp(native.appStatePatchInto, native.appStatePatchSize, header, patchWire)
+	appStateStats.rustPatches++
+	return result
+}
+
+/**
+ * Apply one SyncdSnapshot through Rust: the decodeSyncdSnapshot
+ * semantics (fresh state from the snapshot's records, then snapshot
+ * MAC verification). Returns null when the module is disabled.
+ */
+export const applyAppStateSnapshotHybrid = (
+	name: WAPatchName,
+	snapshotWire: Uint8Array,
+	keys: AppStateKeyInput[],
+	options: AppStateOptions = {}
+): AppStateResultHybrid | null => {
+	const native = appStateNative()
+	if (!native?.appStateSnapshotInto || !native?.appStateSnapshotSize) {
+		appStateStats.nullReturns++
+		return null
+	}
+
+	const header = {
+		name,
+		validateMacs: options.validateMacs ?? true,
+		collectMutations: options.collectMutations ?? true,
+		keys: appStateKeysHeader(keys)
+	}
+	const result = runAppStateOp(native.appStateSnapshotInto, native.appStateSnapshotSize, header, snapshotWire)
+	appStateStats.rustSnapshots++
+	return result
 }
