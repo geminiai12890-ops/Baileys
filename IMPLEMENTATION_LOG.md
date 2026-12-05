@@ -2064,7 +2064,7 @@ existing module suites run under their flags.
   continuing conversations across repository instances and across
   TS/hybrid peers).
 
-Commits: 38d9b32 (codec+compression), 0b0a595 (noise), f989654
+Commits: 1d5e6f5 (codec+compression), 0b0a595 (noise), f989654
 (history), 6ab642c (media), 5f4a572 (app-state), 2cbd854 (signal),
 20f446e (helper extraction + lint autofix), a0d0b9c (counter-lease
 fix), 8577765 (harness corrections), plus this record + ROLLOUT.md.
