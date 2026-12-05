@@ -7,10 +7,16 @@
 // bridge (the stat stays at its baseline when the wiring is absent).
 // Flags are process.env switches read at call time by the bridge, so
 // tests toggle them per case and always restore them.
+import { createHash } from 'crypto'
 import { Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import { deflateSync, gzipSync } from 'zlib'
-import { createDecompressorStreamHybrid, getCodecRoutingStats } from '../../Hybrid/bridge'
+import { proto } from '../../../WAProto/index.js'
+import { NOISE_WA_HEADER } from '../../Defaults'
+import { createDecompressorStreamHybrid, getCodecRoutingStats, makeNoiseHandlerForSocket } from '../../Hybrid/bridge'
+import type { KeyPair } from '../../Types'
+import { aesDecryptGCM, aesEncryptGCM, Curve, hkdf } from '../../Utils/crypto'
+import { makeNoiseHandler } from '../../Utils/noise-handler'
 import type { BinaryNode } from '../../WABinary'
 import { decodeBinaryNode, encodeBinaryNode } from '../../WABinary'
 import { decompressingIfRequired } from '../../WABinary/decode'
@@ -164,5 +170,298 @@ describe('Fase 10 wiring: compression stream adapter (link-preview decoder shape
 		await expect(pipeline(Readable.from([Buffer.from('not a zlib stream at all')]), adapter)).rejects.toThrow(
 			/COMPRESSION_/
 		)
+	})
+})
+
+// ---------------------------------------------------------------------------
+// Noise: mock XX responder + certificate chain factory, ported from
+// native/noise-interop.test.mjs (the R-2 parity harness).
+// ---------------------------------------------------------------------------
+const sha256 = (data: Uint8Array) => createHash('sha256').update(data).digest()
+
+const encodeCertDetails = (opts: { serial?: number | null; issuerSerial?: number | null; key?: Uint8Array | null }) =>
+	proto.CertChain.NoiseCertificate.Details.encode({
+		...(opts.serial !== null && opts.serial !== undefined ? { serial: opts.serial } : {}),
+		...(opts.issuerSerial !== null && opts.issuerSerial !== undefined ? { issuerSerial: opts.issuerSerial } : {}),
+		...(opts.key !== null && opts.key !== undefined ? { key: opts.key } : {}),
+		notBefore: 0,
+		notAfter: 253402300799
+	}).finish()
+
+const makeChainFactory = () => {
+	const root = Curve.generateKeyPair()
+	const intermediate = Curve.generateKeyPair()
+	const serverStatic = Curve.generateKeyPair()
+	const build = () => {
+		const intermediateDetails = encodeCertDetails({ serial: 1, issuerSerial: 0, key: intermediate.public })
+		const leafDetails = encodeCertDetails({ serial: 2, issuerSerial: 1, key: serverStatic.public })
+		return Buffer.from(
+			proto.CertChain.encode({
+				intermediate: {
+					details: intermediateDetails,
+					signature: Buffer.from(Curve.sign(root.private, intermediateDetails))
+				},
+				leaf: {
+					details: leafDetails,
+					signature: Buffer.from(Curve.sign(intermediate.private, leafDetails))
+				}
+			}).finish()
+		)
+	}
+
+	return { root, serverStatic, build, rootConfig: { publicKey: root.public, serial: 0 } }
+}
+
+const NOISE_MODE = Buffer.from('Noise_XX_25519_AESGCM_SHA256\0\0\0\0', 'utf8')
+const ivFor = (counter: number) => {
+	const b = Buffer.alloc(12)
+	b.writeUInt32BE(counter >>> 0, 8)
+	return b
+}
+
+class MockNoiseServer {
+	private hash: Buffer
+	private salt: Buffer
+	private encKey: Buffer
+	private decKey: Buffer
+	private counter = 0
+	private transport: { encKey: Buffer; decKey: Buffer; read: number; write: number } | undefined
+
+	constructor(
+		private readonly eph: KeyPair,
+		private readonly staticPair: KeyPair
+	) {
+		this.hash = NOISE_MODE.byteLength === 32 ? Buffer.from(NOISE_MODE) : sha256(NOISE_MODE)
+		this.salt = this.hash
+		this.encKey = this.hash
+		this.decKey = this.hash
+		this.auth(NOISE_WA_HEADER)
+	}
+
+	private auth(d: Uint8Array) {
+		if (!this.transport) {
+			this.hash = sha256(Buffer.concat([this.hash, d]))
+		}
+	}
+
+	private localHKDF(d: Uint8Array) {
+		const key = hkdf(Buffer.from(d), 64, { salt: this.salt, info: '' })
+		return [key.subarray(0, 32), key.subarray(32)] as const
+	}
+
+	private mix(d: Uint8Array) {
+		const [w, r] = this.localHKDF(d)
+		this.salt = Buffer.from(w)
+		this.encKey = Buffer.from(r)
+		this.decKey = Buffer.from(r)
+		this.counter = 0
+	}
+
+	private encrypt(p: Uint8Array) {
+		if (this.transport) {
+			return this.transportEncrypt(p)
+		}
+
+		const out = aesEncryptGCM(p, this.encKey, ivFor(this.counter++), this.hash)
+		this.auth(out)
+		return out
+	}
+
+	private decrypt(c: Uint8Array) {
+		if (this.transport) {
+			return this.transportDecrypt(c)
+		}
+
+		const out = aesDecryptGCM(c, this.decKey, ivFor(this.counter++), this.hash)
+		this.auth(c)
+		return out
+	}
+
+	buildServerHello(clientEphPub: Uint8Array, certChain: Buffer) {
+		this.auth(clientEphPub)
+		this.auth(this.eph.public)
+		this.mix(Curve.sharedKey(this.eph.private, clientEphPub))
+		const encStatic = this.encrypt(this.staticPair.public)
+		this.mix(Curve.sharedKey(this.staticPair.private, clientEphPub))
+		const encPayload = this.encrypt(certChain)
+		return { ephemeral: this.eph.public, static: Buffer.from(encStatic), payload: Buffer.from(encPayload) }
+	}
+
+	receiveClientFinish(keyEnc: Uint8Array, payloadEnc: Uint8Array) {
+		const clientStaticPub = this.decrypt(keyEnc)
+		this.mix(Curve.sharedKey(this.eph.private, clientStaticPub))
+		const payload = this.decrypt(payloadEnc)
+		return { clientStaticPub: Buffer.from(clientStaticPub), payload: Buffer.from(payload) }
+	}
+
+	finishInit() {
+		const [w, r] = this.localHKDF(new Uint8Array(0))
+		this.transport = { encKey: Buffer.from(r), decKey: Buffer.from(w), read: 0, write: 0 }
+	}
+
+	private transportEncrypt(p: Uint8Array) {
+		const t = this.transport!
+		return aesEncryptGCM(p, t.encKey, ivFor(t.write++), Buffer.alloc(0))
+	}
+
+	private transportDecrypt(c: Uint8Array) {
+		const t = this.transport!
+		return aesDecryptGCM(c, t.decKey, ivFor(t.read++), Buffer.alloc(0))
+	}
+
+	frame(data: Uint8Array) {
+		const enc = this.transportEncrypt(data)
+		const out = Buffer.alloc(3 + enc.length)
+		out[0] = (enc.length >> 16) & 0xff
+		out[1] = (enc.length >> 8) & 0xff
+		out[2] = enc.length & 0xff
+		Buffer.from(enc).copy(out, 3)
+		return out
+	}
+
+	decryptFrame(wire: Buffer) {
+		// the client's first frame is prefixed with the Noise intro
+		// header, which only ever travels client -> server
+		return Buffer.from(this.transportDecrypt(wire.subarray(NOISE_WA_HEADER.length + 3)))
+	}
+}
+
+const silentLogger = () => {
+	const logger = {
+		level: 'silent',
+		trace: () => {},
+		debug: () => {},
+		info: () => {},
+		warn: () => {},
+		error: () => {},
+		fatal: () => {},
+		child: () => logger
+	}
+	return logger as never
+}
+
+describe('Fase 10 wiring: noise handler at the socket interface', () => {
+	const runHandshake = async (
+		makeHandler: (opts: never) => {
+			processHandshake: (h: proto.IHandshakeMessage, k: KeyPair) => Uint8Array
+			encrypt: (p: Uint8Array) => Uint8Array
+			finishInit: () => Promise<void> | void
+			encodeFrame: (d: Uint8Array) => Buffer
+			decodeFrame: (d: Buffer, onFrame: (f: Uint8Array | BinaryNode) => void) => Promise<void>
+		},
+		useMockRoot: boolean
+	) => {
+		const { serverStatic, build, rootConfig } = makeChainFactory()
+		const chain = build()
+		const clientEph = Curve.generateKeyPair()
+		const clientNoise = Curve.generateKeyPair()
+		const serverEph = Curve.generateKeyPair()
+		const server = new MockNoiseServer(serverEph, serverStatic)
+		const hello = server.buildServerHello(clientEph.public, chain)
+
+		const handler = makeHandler({
+			keyPair: clientEph,
+			NOISE_HEADER: NOISE_WA_HEADER,
+			logger: silentLogger(),
+			...(useMockRoot ? { certificateRoot: rootConfig } : {})
+		} as never)
+
+		const keyEnc = handler.processHandshake({ serverHello: hello }, clientNoise)
+		const payload = Buffer.from('client-payload-bytes')
+		const payloadEnc = handler.encrypt(payload)
+		const finish = server.receiveClientFinish(keyEnc, payloadEnc)
+		expect(Buffer.from(finish.clientStaticPub).equals(clientNoise.public)).toBe(true)
+		expect(finish.payload.equals(payload)).toBe(true)
+
+		await handler.finishInit()
+		server.finishInit()
+		return { handler, server }
+	}
+
+	it('returns null with the flag off so the socket keeps the stock handler', () => {
+		setFlags({})
+		expect(
+			makeNoiseHandlerForSocket({
+				keyPair: Curve.generateKeyPair(),
+				NOISE_HEADER: NOISE_WA_HEADER,
+				logger: silentLogger()
+			})
+		).toBeNull()
+	})
+
+	it('completes a mock-server handshake and transport round trip identical to the TS handler', async () => {
+		setFlags({ BAILEYS_HYBRID_NOISE: '1' })
+		const hybrid = await runHandshake(opts => {
+			const h = makeNoiseHandlerForSocket(opts)
+			if (!h) {
+				throw new Error('hybrid noise adapter unavailable with the flag on')
+			}
+
+			expect(h.isNative).toBe(true)
+			return h
+		}, true)
+
+		setFlags({})
+		const ts = await runHandshake(opts => makeNoiseHandler(opts) as never, true)
+
+		// client -> server transport frame, decrypted by each side's server
+		const node: BinaryNode = { tag: 'iq', attrs: { id: 'T1', type: 'get', xmlns: 'w:p' }, content: [] }
+		for (const { handler, server } of [hybrid, ts]) {
+			const wire = handler.encodeFrame(encodeBinaryNode(node))
+			expect(server.decryptFrame(wire).equals(Buffer.from(encodeBinaryNode(node)))).toBe(true)
+		}
+
+		// server -> client: frames delivered decoded, even when the chunk
+		// splits mid-frame and two frames arrive in one chunk
+		for (const { handler, server } of [hybrid, ts]) {
+			const stanza: BinaryNode = { tag: 'presence', attrs: { from: '1@s.whatsapp.net', type: 'available' } }
+			const wireA = server.frame(encodeBinaryNode(stanza))
+			const wireB = server.frame(encodeBinaryNode(node))
+			const received: (Uint8Array | BinaryNode)[] = []
+			const joined = Buffer.concat([wireA, wireB])
+			await handler.decodeFrame(joined.subarray(0, 5), f => received.push(f))
+			await handler.decodeFrame(joined.subarray(5), f => received.push(f))
+			expect(received).toEqual([stanza, node])
+		}
+
+		;(hybrid.handler as { destroy?: () => void }).destroy?.()
+	})
+
+	it('rejects a foreign-root chain with the stock error message, on both paths', async () => {
+		const { serverStatic, build } = makeChainFactory()
+		const chain = build()
+
+		const attempt = (
+			makeHandler: (opts: never) => { processHandshake: (h: proto.IHandshakeMessage, k: KeyPair) => Uint8Array }
+		) => {
+			const clientEph = Curve.generateKeyPair()
+			const server = new MockNoiseServer(Curve.generateKeyPair(), serverStatic)
+			const hello = server.buildServerHello(clientEph.public, chain)
+			const handler = makeHandler({
+				keyPair: clientEph,
+				NOISE_HEADER: NOISE_WA_HEADER,
+				logger: silentLogger()
+				// no certificateRoot: the default WhatsApp root must reject
+				// the factory chain, identically on both implementations
+			} as never)
+			return () => handler.processHandshake({ serverHello: hello }, Curve.generateKeyPair())
+		}
+
+		setFlags({})
+		expect(attempt(opts => makeNoiseHandler(opts) as never)).toThrow(
+			'noise intermediate certificate signature invalid'
+		)
+
+		setFlags({ BAILEYS_HYBRID_NOISE: '1' })
+		expect(
+			attempt(opts => {
+				const h = makeNoiseHandlerForSocket(opts)
+				if (!h) {
+					throw new Error('hybrid noise adapter unavailable with the flag on')
+				}
+
+				return h
+			})
+		).toThrow('noise intermediate certificate signature invalid')
 	})
 })

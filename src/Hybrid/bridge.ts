@@ -872,6 +872,73 @@ export const verifyNoiseCertificateChainHybrid = (
 	return true
 }
 
+export type SocketNoiseHandler = ReturnType<typeof makeNoiseHandler> & {
+	readonly isNative: boolean
+	destroy: () => void
+}
+
+/**
+ * Fase 10 wiring adapter: the socket-layer shape of `makeNoiseHandler`
+ * (callback-driven `decodeFrame`, promise `finishInit`) backed by the
+ * R-2 hybrid handler. Returns null when the noise module is off or the
+ * native addon is unavailable, so the socket keeps the stock handler.
+ * Certificate verification is the hybrid handler's own — the Rust path
+ * reproduces 7.0.2's full-chain semantics and error strings exactly
+ * (proven in native/noise-interop.test.mjs); if native setup itself
+ * fails, makeNoiseHandlerHybrid falls back to a TS-backed handler and
+ * `isNative` reports false. Frame delivery mirrors the TS handler:
+ * raw payloads before transport, decoded BinaryNodes after, with the
+ * same trace logging.
+ */
+export const makeNoiseHandlerForSocket = (options: HybridNoiseOptions): SocketNoiseHandler | null => {
+	if (!isHybridEnabled('noise')) {
+		return null
+	}
+
+	const hybrid = makeNoiseHandlerHybrid(options)
+	const baseLogger = options.logger ?? silentLogger()
+	const logger = baseLogger.child({ class: 'ns' })
+	let transportReady = false
+
+	return {
+		isNative: hybrid.isNative,
+		encrypt: (plaintext: Uint8Array) => hybrid.encrypt(plaintext),
+		decrypt: (ciphertext: Uint8Array) => hybrid.decrypt(ciphertext),
+		authenticate: (data: Uint8Array) => hybrid.authenticate(data),
+		mixIntoKey: (data: Uint8Array) => hybrid.mixIntoKey(data),
+		processHandshake: (handshake: proto.IHandshakeMessage, noiseKey: KeyPair) => {
+			const serverHello = handshake.serverHello!
+			return hybrid.processHandshake(
+				{
+					serverHello: {
+						ephemeral: serverHello.ephemeral!,
+						static: serverHello.static!,
+						payload: serverHello.payload!
+					}
+				},
+				noiseKey
+			)
+		},
+		finishInit: async () => {
+			hybrid.finishInit()
+			transportReady = true
+			logger.trace('Noise handler transitioned to Transport state')
+		},
+		encodeFrame: (data: Uint8Array) => hybrid.encodeFrame(data),
+		decodeFrame: async (data: Uint8Array, onFrame: (frame: Uint8Array | BinaryNode) => void) => {
+			for (const frame of hybrid.feedBytes(data)) {
+				const delivered: Uint8Array | BinaryNode = transportReady ? await decodeBinaryNode(frame) : frame
+				if (logger.level === 'trace') {
+					logger.trace({ msg: (delivered as BinaryNode)?.attrs?.id }, 'recv frame')
+				}
+
+				onFrame(delivered)
+			}
+		},
+		destroy: () => hybrid.destroy()
+	}
+}
+
 // ---------------------------------------------------------------------------
 // R-3: WAProto protobuf through Rust (wire-level codec, native/src/proto.rs).
 //

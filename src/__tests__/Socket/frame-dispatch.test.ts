@@ -44,6 +44,15 @@ jest.unstable_mockModule('../../Utils/noise-handler', () => ({
 	})
 }))
 
+// This suite isolates frame dispatch with the fake noise handler
+// above. The Fase 10 hybrid noise selection is env-driven at socket
+// creation, so pin it off for this suite: with BAILEYS_HYBRID_NOISE=1
+// the socket would (correctly) prefer the real Rust-backed handler
+// and the fake would never see a frame. Dispatch semantics — the
+// subject of this suite — are identical on either handler.
+const hybridNoiseFlag = process.env.BAILEYS_HYBRID_NOISE
+delete process.env.BAILEYS_HYBRID_NOISE
+
 jest.unstable_mockModule('../../Socket/Client/index', () => ({
 	AbstractSocketClient,
 	WebSocketClient: FakeSocketClient
@@ -76,6 +85,14 @@ const setup = async () => {
 }
 
 const node: BinaryNode = { tag: 'ib', attrs: { from: 's.whatsapp.net' }, content: [{ tag: 'dirty', attrs: {} }] }
+
+afterAll(() => {
+	if (hybridNoiseFlag === undefined) {
+		delete process.env.BAILEYS_HYBRID_NOISE
+	} else {
+		process.env.BAILEYS_HYBRID_NOISE = hybridNoiseFlag
+	}
+})
 
 describe('received frame dispatch', () => {
 	it('still reaches the other listeners when one listener throws', async () => {

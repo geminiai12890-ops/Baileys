@@ -3,6 +3,7 @@ import { randomBytes } from 'crypto'
 import { URL } from 'url'
 import { promisify } from 'util'
 import { proto } from '../../WAProto/index.js'
+import { makeNoiseHandlerForSocket } from '../Hybrid/bridge'
 import {
 	DEF_CALLBACK_PREFIX,
 	DEF_TAG_PREFIX,
@@ -126,13 +127,19 @@ export const makeSocket = (config: SocketConfig) => {
 	/** ephemeral key pair used to encrypt/decrypt communication. Unique for each connection */
 	const ephemeralKeyPair = Curve.generateKeyPair()
 	/** WA noise protocol wrapper */
-	const noise = makeNoiseHandler({
+	// Fase 10 wiring (R-2): with BAILEYS_HYBRID_NOISE=1 the socket runs
+	// on the Rust-backed handler (identical interface, identical
+	// certificate verification semantics); otherwise — and whenever the
+	// native addon is unavailable — this is exactly the stock handler.
+	const noiseOptions = {
 		keyPair: ephemeralKeyPair,
 		NOISE_HEADER: NOISE_WA_HEADER,
 		logger,
 		routingInfo: authState?.creds?.routingInfo,
 		certificateRoot: config.noiseCertificateRoot
-	})
+	}
+	const hybridNoise = makeNoiseHandlerForSocket(noiseOptions)
+	const noise = hybridNoise ?? makeNoiseHandler(noiseOptions)
 
 	const ws = new WebSocketClient(url, config)
 
@@ -681,6 +688,8 @@ export const makeSocket = (config: SocketConfig) => {
 		ws.removeAllListeners('message')
 
 		signalRepository.close?.()
+		// release the native core behind the hybrid noise handler, if any
+		hybridNoise?.destroy()
 
 		if (!ws.isClosed && !ws.isClosing) {
 			try {
