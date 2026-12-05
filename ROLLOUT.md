@@ -290,3 +290,68 @@ scenarios completes on both arms with the wired code paths active
 - Routing statistics for every module are exposed from
   `src/Hybrid/bridge.ts` (`get*RoutingStats`) — use them to confirm a
   flag is actually taking the Rust path after enabling it.
+
+## Troubleshooting: 401 / loggedOut around pairing
+
+A 401 (`DisconnectReason.loggedOut`, delivered as a `<failure>`
+node or stream:error) is a **post-handshake** server verdict: the
+server only sends it after decrypting your ClientFinish and
+evaluating the login/registration payload. A Noise-layer failure
+(bad keys, bad framing, certificate rejection) aborts earlier,
+inside connection setup, with a handshake/decrypt/certificate
+error — it cannot surface as a clean 401. Work through these steps
+in order; each one discriminates between the remaining causes.
+
+**Step 0 — confirm what actually ran, and what actually failed.**
+- Log `process.platform`/`process.arch`, whether the native addon
+  loaded (`isNativeAvailable()` from the bridge), and the noise
+  handler's `isNative`. Only a linux-x64 prebuild ships today; on
+  any other platform without a local cargo build, every flag
+  silently resolves to the TS path and the run was stock-equivalent
+  by construction.
+- Capture the full `connection.update` payload: the Boom
+  `statusCode`, its `data` node (for stream:error, the reason child
+  — e.g. `device_removed`), and for a `<failure>` node its
+  `attrs.reason`. Confirm the 401 came from the server, not from
+  your own framework mapping another disconnect onto loggedOut.
+
+**Step 1 — place the failure in the pairing timeline.**
+- *401 before any QR is shown:* the client found existing creds
+  (`creds.me` set) and attempted a login the server no longer
+  accepts. Prime suspect is the auth folder (stale, logged-out, or
+  written by an incompatible implementation), not the transport.
+- *401 after scanning, before pair-success:* the server rejected
+  the pairing itself (account/ref side). Stock-side cause.
+- *401 after pair-success + the 515 restart, on the new
+  connection:* check persistence — after pair-success your app must
+  receive `creds.update` with `me` set and actually write it
+  (verify `creds.json` on disk changed and contains the new `me`).
+  A restart that reads stale creds produces exactly this 401.
+- Also rule out two processes sharing one auth folder.
+
+**Step 2 — flag bisection (one variable per run, same auth
+folder, same bot code).**
+1. `BAILEYS_HYBRID_NOISE=0` — the only hybrid module inside the
+   handshake. If 401 persists, the Rust transport is exonerated.
+2. `BAILEYS_HYBRID_SIGNAL=0` — the only module adjacent to creds
+   state (audit note: no wired signal operation can execute before
+   login completes, so this is elimination, not expectation).
+3. `BAILEYS_HYBRID_CODEC=0` — pairing stanzas are below the encode
+   threshold and the pair-success reply is byte-identical even when
+   forced through Rust (regression-pinned), but one run closes the
+   class.
+4. `BAILEYS_HYBRID_COMPRESSION=0` — covers the inbound-frame
+   inflate of the pair-success frame.
+   HISTORY / MEDIA / APPSTATE cannot execute before login; they
+   are already exonerated for a pairing-time 401 by timing.
+
+**Step 3 — the two decisive controls.**
+- *All flags off, same auth folder, same bot code:* flags-off is
+  test-proven identical to stock 7.0.2. If 401 persists here, the
+  cause is in the auth state, the account, or the app wiring —
+  not in the hybrid build.
+- *Fresh empty auth folder, all flags on:* if pairing completes,
+  the old folder was the problem. If it fails at the same point
+  with the same server verdict, keep the Step 0/1 captures and
+  report them — that combination is the one the local audit could
+  not reproduce or explain.
