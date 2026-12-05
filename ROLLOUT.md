@@ -3,6 +3,38 @@
 How to turn the Rust hybrid modules on in production, what each flag
 buys (and what it does not), and how to roll back.
 
+## Installing (auto-install)
+
+End users only run `npm install` — no Rust toolchain is needed. A
+postinstall script (`native/install.mjs`) resolves the native addon
+in three tiers:
+
+1. `native/index.node` already present (a local build) — untouched.
+2. A bundled prebuild for this platform/arch
+   (`native/prebuilds/<platform>-<arch>/index.node`) — copied into
+   place. **Verified prebuilds: `linux-x64` (glibc) only**, committed
+   in the repo and proven end-to-end from a clean install with no
+   cargo on PATH (see IMPLEMENTATION_LOG.md, auto-install phase).
+3. No prebuild, but the Rust sources and `cargo` are available — a
+   local build with `target-cpu=native`.
+
+If none of these apply (any other platform/arch without cargo), the
+install still succeeds: the addon is simply absent and every flag
+silently resolves to the stock TS path. A GitHub Actions workflow
+(`native-prebuilds.yml`) builds the remaining matrix (linux-arm64,
+darwin-x64, darwin-arm64, win32-x64) at release time; those binaries
+are **not yet CI-verified** — until they are committed under
+`native/prebuilds/`, users on those platforms get tier 3 or the TS
+fallback. The bridge also resolves
+`native/prebuilds/<platform>-<arch>/index.node` directly at load
+time, so a prebuild dropped in by hand works even without the
+postinstall copy.
+
+The shipped linux-x64 prebuild is compiled for a portable baseline
+(x86-64-v2 + explicit AES/SHA codegen), not `target-cpu=native`; on
+the media bench it measured at parity with the native build
+(hardware AES/SHA active). It requires glibc ≥ 2.34 symbols.
+
 ## Ground rules
 
 - Every hybrid path is behind an environment flag

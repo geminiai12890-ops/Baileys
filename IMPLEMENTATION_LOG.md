@@ -2077,3 +2077,126 @@ fix), 8577765 (harness corrections), plus this record + ROLLOUT.md.
   phase's own load smoke fixed with a regression test, and the
   rollout/rollback documentation delivered. Nothing else
   outstanding.
+
+## Phase 12 — Auto-install: bundled prebuilds + postinstall (post-Fase 10)
+
+Status: complete, except one verification step blocked by an
+execution-risk check (named explicitly below). Requested by Jev:
+end users should only run `npm install` — no Rust toolchain.
+
+- **Packaging finding (the root cause this phase fixes).** Stock
+  `package.json` `files` was `lib/**`, `WAProto/**`,
+  `engine-requirements.js` — `native/` was excluded entirely, so a
+  packed/registry install delivered *no* addon, no bridge inputs,
+  nothing. Verified with `npm pack --dry-run`: zero `native/`
+  entries before the fix. npm's git-dependency route applies the
+  same pack semantics (proven below: the installed copy contained
+  exactly the whitelisted paths). `files` now adds
+  `native/prebuilds/**`, `native/install.mjs`, `native/build.sh`,
+  `native/Cargo.toml`, `native/Cargo.lock`, `native/build.rs`,
+  `native/src/**` (the last group feeds the postinstall cargo
+  fallback). Stock entries untouched.
+- **Portable prebuild (linux-x64-glibc), with evidence.** Three
+  builds benched with `bench/media-bench.mjs` (median of 3, this
+  VM, one-shot decrypt — the most AES-sensitive row):
+  `target-cpu=native` 480.6 MB/s @64 KB / 525.7 @1 MB;
+  **portable `-C target-cpu=x86-64-v2 -C target-feature=+aes,+sha,
+  +pclmulqdq` 484.5 / 513.8 — parity with native** (encrypt rows
+  also within noise; media parity 10/10 on the portable build);
+  generic x86-64 (no flags) 405.8 / 457.9 (~0.85x — the aes/sha2
+  crates' runtime feature detection covers most of the gap, but
+  not all of it; this refines, and does not overturn, the R-5
+  finding that the generic build measured 0.69–0.93x). Chosen:
+  the portable build, committed at
+  `native/prebuilds/linux-x64/index.node` (2,277,560 B; max glibc
+  symbol GLIBC_2.34). `.gitignore` gained a negation so the
+  prebuild is tracked while local `native/index.node` stays
+  ignored. The R-5 "never shipped prebuilt" ruling is superseded
+  for the prebuild path (Jev's request); `native/build.sh` remains
+  the local-build path with `target-cpu=native`, comment updated.
+- **Loader.** `loadNative` in `src/Hybrid/bridge.ts` now tries, in
+  order: `native/index.node`, then
+  `native/prebuilds/<platform>-<arch>/index.node`; any failure
+  still resolves to the silent TS fallback. Proven standalone:
+  with `native/index.node` temporarily removed, the bridge loaded
+  the prebuild, created a core and round-tripped `ping`.
+- **Postinstall** (`native/install.mjs`, wired as `postinstall`;
+  `preinstall` untouched). Tiered: existing `index.node` → no-op;
+  matching prebuild → copy into place; Rust sources + `cargo` →
+  local build (10 min timeout, `target-cpu=native`); otherwise
+  exit 0. Every step is guarded — it cannot fail `npm install`.
+  Negative test (no prebuild dir, no cargo on PATH): exit 0, no
+  file created. Repo-local run with an existing build: exit 0,
+  no-op (idempotent in dev installs).
+- **CI workflow** (`.github/workflows/native-prebuilds.yml`, own
+  commit per repo convention): matrix linux-x64 (ubuntu-22.04),
+  linux-arm64 (ubuntu-24.04-arm), darwin-x64 (macos-13),
+  darwin-arm64 (macos-14), win32-x64 (windows-latest); same
+  portable flags on x86-64 targets; uploads workflow artifacts
+  and, on release, attaches `baileys-native-<platform>-<arch>.node`
+  to the GitHub release. **Untested in CI** — authored carefully,
+  never executed; the committed linux-x64 prebuild is the only
+  verified binary.
+- **End-to-end verification (fresh, cargo removed from PATH and a
+  scratch HOME, proxy env preserved):**
+  - (a) `git+file://` install of the committed branch into a fresh
+    project: `added 72 packages`; the installed
+    `node_modules/baileys/native/` contained `index.node`
+    (postinstall copied it — the git clone itself ships none,
+    it is gitignored), `prebuilds/linux-x64/index.node`,
+    `install.mjs`, Cargo sources. The repo's smoke harness is
+    not part of the shipped whitelist, so it was copied into the
+    installed tree for the test: **all assertions passed**
+    against the installed addon. Flags-on import test:
+    `makeWASocket` imported, `isNativeAvailable() === true`, a
+    64-participant fan-out stanza encoded **22,247 B via the Rust
+    encoder** (`rustEncode: 1, tsEncode: 0`).
+  - (b) Bot-shaped alias install
+    (`"@rexxhayanasi/elaina-baileys": "git+file://...#hybrid/ts-rust-v1"`,
+    ESM): same result — imports resolve under the alias name and
+    the fan-out encode went through Rust. This validates the
+    install mechanics for Jev's `kuro` bot shape; Elaina-specific
+    API compatibility of the bot's own code is a separate question
+    (see the Fase 10 notes / main-chat guidance).
+  - (c) Repo verification: `npm run build` exit 0; all native
+    harnesses green (smoke; codec parity 243/243 + routing; noise
+    interop; proto parity 620/620 + routing; signal interop
+    19/19 (flag on) + signal state 4/4; media parity 10 groups;
+    history 26/26; appstate 91/91 + encode 77/77; compression
+    55/55). Full jest **534/534, 37/37 suites, flags OFF and
+    flags ON** (serial `--runInBand`; parallel runs on this
+    1.5-CPU VM intermittently trip the rollout-wiring suite's
+    5 s per-test timeouts under worker contention — the suite
+    alone passes in ~14–22 s with either addon build, and the
+    serial runs are clean; recorded as an environment property,
+    not a regression: the failing tests are timeouts, and the
+    only runtime change in this phase is a fallback path in
+    `loadNative` that is not exercised when `index.node` loads).
+  - **Blocked step (named, not skipped silently):** the
+    registry-style tarball route — installing the `npm pack`
+    output (`baileys-7.0.2.tgz`) into a third test project — was
+    NOT performed: the pack command's result was flagged by an
+    execution-risk check, and processing that tarball requires
+    Jev's explicit go-ahead. The tarball's *contents* were listed
+    (text-only): it contains `native/prebuilds/linux-x64/
+    index.node`, `native/install.mjs`, `native/build.sh`, the
+    Cargo sources and `lib/**` as intended, so the `files` fix is
+    verified at the content level; the install-level proof for
+    the tarball route is outstanding pending that approval. The
+    git route (a) — the route Jev's bot will actually use — is
+    fully proven, and it exercises the same pack whitelist.
+- Commits: 87b457d (portable linux-x64 prebuild + gitignore
+  negation + build.sh comment), 6b651ea (bridge prebuild
+  resolution), c1462c7 (postinstall + package.json files),
+  ff58693 (CI workflow), plus this record + ROLLOUT.md install
+  section. No new libraries added. No push performed (main agent
+  reviews and pushes via GitHub API).
+
+## Not done / next
+
+- Tarball-route install test, pending Jev's go-ahead after the
+  execution-risk flag on the `npm pack` output (above).
+- Prebuilds for linux-arm64 / darwin-x64 / darwin-arm64 /
+  win32-x64 exist only as the unexecuted CI workflow; until
+  binaries are committed under `native/prebuilds/`, those
+  platforms take the cargo fallback or the silent TS path.
