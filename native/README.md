@@ -66,17 +66,24 @@ to `native/index.node`, where `src/Hybrid/bridge.ts` loads it).
   bytes), 5 packed (elemClass + count + values), 6 unknown (wireType
   + raw payload). TS unflatten mirrors protobufjs's constructor shape
   (repeated fields default to `[]`, maps to `{}`).
-- **Caller-provided output buffers (`protoEncodeInto` /
-  `protoDecodeInto` + `*Size`):** napi 2's Vec→Uint8Array/Buffer
-  return conversion measured ~3 µs/KB (~185 µs at 64 KB; a pure echo
-  export ran at 5.4k ops/s), while writing into a caller-provided
-  Buffer ran at 323k ops/s for the same 64 KB. Input Buffers are free
-  (3M ops/s). This tax applies to the R-1/R-2 Vec-returning exports
-  too — it was part of what earlier phases recorded as "transit cost"
-  — but those phases are closed; the into-pattern is the rule from
-  R-3 onward. Contract: `*Into` returns bytes written, or 0 when the
+- **Caller-provided output buffers (the into-pattern, all modules):**
+  napi 2's Vec→Uint8Array/Buffer return conversion measured ~3 µs/KB
+  (~185 µs at 64 KB; a pure echo export ran at 5.4k ops/s), while
+  writing into a caller-provided Buffer ran at 323k ops/s for the
+  same 64 KB. Input Buffers are free (3M ops/s). R-3 shipped the
+  pattern first (`protoEncodeInto` / `protoDecodeInto` + `*Size`);
+  the into-buffer retrofit then applied it to the R-1 codec
+  (`encodeNodeStanzaInto` / `decodeNodeStanzaInto` + `*Size`) and the
+  R-2 noise ops, and the Vec-returning exports were removed. Contract
+  for stateless ops: `*Into` returns bytes written, or 0 when the
   buffer is too small; the bridge then queries `*Size` and retries
-  once with an exact buffer.
+  once with an exact buffer. The noise ops are stateful and cannot
+  be re-run for sizing (counters/transcript advance), so they adapt
+  the contract: a too-small call runs the op once and stashes the
+  result inside the core; `noisePendingSize` reports its exact
+  length and the retry of the same `*Into` export serves the stash
+  verbatim. Calling a different byte-producing op while a stash is
+  pending returns a structured `NOISE_PENDING_MISMATCH` error.
 - **Routing: TS by default at every size.** The Phase 4 bench
   (`bench/proto-bench.mjs`) found no crossover in the realistic range
   (encode 0.04–0.27x, decode 0.004–0.22x of protobufjs from 13 B to
@@ -126,6 +133,19 @@ to `native/index.node`, where `src/Hybrid/bridge.ts` loads it).
   the design's R-2 maximum-frame requirement.
 - **No key material is logged** anywhere in the noise path, and
   error strings never contain key bytes (§11).
+- **Into-buffer retrofit evidence (Phase 3 shortcoming #1 revisited):**
+  with the Vec-return tax removed, transport encrypt 245 B rose from
+  ~157k to ~510k ops/s and decrypt 245 B from ~227k to ~365k ops/s in
+  the retrofit session's before/after runs of `bench/noise-bench.mjs`.
+  At 16 KB, decrypt improved in absolute terms (~15.8k → ~23.6k ops/s)
+  and feedBytes likewise (~13.4k → ~21.2k frames/s, matching Phase 3's
+  best run), but the TS side of this shared VM also measured faster
+  in the after session, so the 16 KB decrypt ratio sits at ~1.0x and
+  feed at ~0.6x of the TS loop — the residual is the bridge wrapper +
+  per-crossing cost and VM variance, not the cryptography (in-process
+  Rust AES-GCM remains ~678 MB/s vs OpenSSL ~257 MB/s). No routing
+  change follows from this: `feedBytes` already amortises crossings
+  by decrypting whole chunks inside Rust.
 
 ## WBF1 flat format (one crossing per stanza, design rule B1)
 
@@ -138,23 +158,26 @@ node := u8 contentKind (0 none, 1 string, 2 bytes, 3 children)
 str  := u32be byteLen + utf8 bytes
 ```
 
-`encodeNodeStanza` consumes WBF1 and produces stanza bytes (leading
-0x00 prefix included, exactly like the TS encoder).
-`decodeNodeStanza` consumes stanza bytes and produces WBF1 for
-`unflattenNode` in the bridge. Compressed frames (prefix bit 1) are
-rejected with a `COMPRESSED:` error so the TS side falls back to its
-inflating decoder.
+`encodeNodeStanzaInto` consumes WBF1 and writes stanza bytes (leading
+0x00 prefix included, exactly like the TS encoder) into a
+caller-provided buffer. `decodeNodeStanzaInto` consumes stanza bytes
+and writes WBF1 for `unflattenNode` in the bridge. Compressed frames
+(prefix bit 1) are rejected with a `COMPRESSED:` error so the TS side
+falls back to its inflating decoder.
 
 ## Rulings worth knowing
 
-- **Return values use bindgen `Uint8Array`, never `Buffer::from(Vec)`.**
-  In napi 2 the by-value `Buffer` return path leaks the Vec allocation
-  per call (measured ~24 MB RSS per 1k fanout-64 decodes before the
-  fix). The Uint8Array conversion attaches a finalizer that reclaims
-  the Vec. Under tight synchronous loops RSS still rises to an
-  allocator high-water mark (external-buffer finalizers lag GC), but it
-  plateaus: a second identical 30k-decode batch added 0 MB after the
-  first had settled. Not a leak; noted so nobody re-diagnoses it.
+- **No export returns a Vec anymore (into-buffer retrofit).** The
+  original R-1 ruling — bindgen `Uint8Array`, never `Buffer::from(Vec)`,
+  because the by-value `Buffer` return path leaked the Vec allocation
+  per call (~24 MB RSS per 1k fanout-64 decodes) — was superseded when
+  R-3 measured the Uint8Array conversion itself at ~3 µs/KB. Every
+  byte-producing export (codec, noise, proto) now writes into a
+  caller-provided buffer per the into-pattern above. One echo of the
+  old behaviour remains visible in benches: the codec bench process's
+  end-of-run RSS dropped from ~982 MB to ~361 MB between the
+  Vec-return and into-pattern builds of the same bench (allocator/GC
+  high-water under back-to-back loops, not a per-account figure).
 - The codec is gated in TS by `BAILEYS_HYBRID_CODEC=1`
   (`encodeBinaryNodeHybrid` / `decodeBinaryNodeHybrid` in the bridge),
   default off, with pure-TS fallback on any native error. Existing
@@ -168,15 +191,24 @@ inflating decoder.
   >= 512 bytes (`BAILEYS_HYBRID_CODEC_MIN_BYTES` overrides, compared
   against the estimate). The estimate is a summation walk using string
   lengths — no flattening happens before the decision.
-- **Decode is NOT routed through the bridge.** Native-only decode is
-  on par with TS (8,220 vs 7,929 ops/s on fanout-64), but the WBF1
-  flat transit forces a second tree walk (`unflattenNode`) that made
+- **Decode is NOT routed through the bridge (ruling revisited after
+  the into-buffer retrofit — it stands).** Native-only decode is on
+  par with TS (8,220 vs 7,929 ops/s on fanout-64), but the WBF1 flat
+  transit forces a second tree walk (`unflattenNode`) that made
   bridge decode slower than TS at every measured size (0.23–0.39x).
-  `decodeBinaryNodeHybrid` therefore always uses the TS codec until
-  that transit cost is solved; `decodeNodeStanza` remains exported for
-  the parity harness only.
+  The retrofit re-measured with the Vec-return tax removed
+  (`bench/codec-decode-bench.mjs`, decode threshold forced to 0):
+  bridge decode improved everywhere (payload-16384 0.03x → 0.14x,
+  text-1to1 0.24x → 0.60x, fanout-64 0.38x → 0.46x) but still loses
+  at every size — the unflatten walk, not the return path, dominates.
+  `decodeBinaryNodeHybrid` therefore routes decode by a threshold
+  (`BAILEYS_HYBRID_CODEC_DECODE_MIN_BYTES`) whose default is
+  `Number.MAX_SAFE_INTEGER`, i.e. decode stays on the TS codec;
+  `decodeNodeStanzaInto` remains in use by the parity harness and by
+  the bench when the threshold is forced.
 - Verify with `node native/codec-parity.test.mjs` (byte parity vs the
   TS codec, 243 fixtures), `node native/codec-routing.test.mjs`
-  (threshold routing, env override, native-error fallback) and
-  `node bench/codec-bench-rust.mjs` (same methodology as
+  (threshold routing incl. decode, env overrides, native-error
+  fallback), `node bench/codec-bench-rust.mjs` and
+  `node bench/codec-decode-bench.mjs` (same methodology as
   `bench/BASELINE.md`).

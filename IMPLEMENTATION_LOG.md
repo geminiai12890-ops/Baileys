@@ -554,3 +554,137 @@ are fresh runs in this session).
   unknown-field preservation protobufjs does not offer, and an
   honest no-crossover measurement with TS routing by default. Next
   per design: R-4 Signal protocol + LID.
+
+## Retrofit — into-buffer returns for R-1 codec + R-2 noise
+
+Skills: executing-plans (retrofit completed in full, incl. the two
+ruling revisits, before R-4 is briefed — Jev's decision and standing
+rule), test-driven-development (routing assertions for decode written
+first and watched failing on the missing `rustDecode` stat; parity and
+interop harnesses rewritten to the *Into exports and watched failing
+on their absence before the native work began),
+systematic-debugging (the napi `Result` type-alias compile failure,
+below), verification-before-completion (every number and test outcome
+below is a fresh run in this session; before/after benches use the
+same scripts and methodology, run back-to-back in this session).
+
+- **What changed.** Every byte-producing export of R-1/R-2 now follows
+  the R-3 into-pattern and the Vec-returning exports were removed:
+  codec — `encodeNodeStanzaInto` / `decodeNodeStanzaInto` +
+  `encodeNodeStanzaSize` / `decodeNodeStanzaSize` (stateless, exact
+  R-3 contract: 0 = too small → `*Size` → one retry); noise —
+  `noiseProcessHandshakeInto`, `noiseEncryptInto`,
+  `noiseDecryptInto`, `noiseEncodeFrameInto`, `noiseFeedBytesInto`.
+  The bridge routes through the shared `callInto` helper (relocated
+  above the R-1 section; proto uses it unchanged) and a noise-specific
+  `callNoiseInto`. `ping` was audited and left alone: it returns the
+  caller's own `Buffer`, allocates no Vec, and pays no return tax.
+- **The stateful adaptation (the one real design problem).** R-3's
+  size query re-runs a pure function; noise ops cannot be re-run —
+  encrypt/decrypt/handshake advance counters and transcript state, so
+  a sizing re-run would emit different bytes. Solution, std-only: a
+  too-small *Into call runs the op ONCE and stashes the result in the
+  core (`ConnectionCore.pending`); `noisePendingSize` reports the
+  exact length and the retry of the same export serves the stash
+  verbatim (retry arguments are ignored). A different byte-producing
+  op called while a stash is pending gets a structured
+  `NOISE_PENDING_MISMATCH` error — never a silent overwrite. The
+  parity/interop harnesses assert the old exports are gone.
+- **No new dependencies.** Jev's guidance for this task was to reach
+  for a library only on a genuine obstacle, evaluated and logged. The
+  stash design needed nothing beyond std; `Cargo.toml`/`Cargo.lock`
+  are untouched.
+- **Systematic debugging — one compile failure.** The first build of
+  `noise_into` failed with 7 errors (E0277/E0308) pointing at the
+  closure's error type. Root cause: in `lib.rs`, `Result` is napi's
+  bindgen-prelude alias, so the closure signature
+  `Result<Vec<u8>, String>` did not mean std's Result and inference
+  unified the error type with `napi::Error` instead. Fixed by
+  spelling `std::result::Result<Vec<u8>, String>` in the signature;
+  no other code changed.
+- **Encode before/after** (`bench/codec-bench-crossover.mjs`, bridge
+  column, same-process TS comparison in each session run):
+
+  | Workload | Ratio before | Ratio after |
+  |---|---:|---:|
+  | fanout-2 | 1.11x | 1.40x |
+  | fanout-4 | 1.68x | 1.99x |
+  | fanout-8 | 1.81x | 2.33x |
+  | fanout-16 | 2.14x | 2.55x |
+  | fanout-32 | 2.15x | 2.82x |
+  | fanout-64 | 3.62x | 3.74x |
+  | payload-2048 | 2.54x | 5.26x |
+  | payload-8192 | 2.86x | 10.36x |
+  | payload-16384 | 8.07x | 17.72x |
+
+  Sub-threshold workloads (ack 0.89→0.82, text-1to1 0.91→0.91,
+  fanout-1 0.98→0.95) are unchanged within variance — they take the
+  TS path by the 512-byte threshold, so no change was expected. The
+  headline bench (`bench/codec-bench-rust.mjs`) agrees: fanout-64
+  encode 2,987 → 4,119 ops/s, appstate-patch 47,025 → 62,391 ops/s,
+  and the bench process's end RSS fell from ~982 MB to ~361 MB
+  between the two builds (allocator/GC high-water class, as ruled
+  before — an observation, not a per-account figure).
+- **Ruling revisit (a) — R-1 decode: the decode-stays-TS ruling
+  STANDS, now on into-pattern evidence.** A decode threshold was
+  implemented (`BAILEYS_HYBRID_CODEC_DECODE_MIN_BYTES`, default
+  `Number.MAX_SAFE_INTEGER`, stanza-length comparison, `rustDecode`
+  routing stat, routing tests for default/forced/raised) and bridge
+  decode measured with the threshold forced to 0
+  (`bench/codec-decode-bench.mjs`, new). Bridge decode improved at
+  every size when the Vec-return tax was removed — payload-16384
+  0.03x → 0.14x (10,412 → 47,810 ops/s), payload-4096 0.07x → 0.26x,
+  text-1to1 0.24x → 0.60x, fanout-64 0.38x → 0.46x — **but it still
+  loses to TS at every measured size**: with the return path fixed,
+  the remaining cost is the WBF1 unflatten second tree walk, exactly
+  the Phase 2 diagnosis. The default therefore stays at
+  MAX_SAFE_INTEGER; the threshold mechanism ships so the ruling can
+  be revisited by measurement if the flat format ever changes.
+- **Ruling revisit (b) — R-2 decrypt/feed at 16 KB**
+  (`bench/noise-bench.mjs`, before/after in this session): handshake
+  unchanged (Rust 1,765 → 1,785 ops/s; the output is 48 bytes, the
+  tax never mattered there). Encrypt 245 B: 157,316 → 509,626 ops/s
+  (ratio vs TS 2.10x → ~7.8x). Decrypt 245 B: 226,919 → 364,936
+  (2.48x → ~3.0x). Decrypt 16 KB: 15,755 → 23,607 ops/s absolute
+  (+50%), but TS also measured faster in the after session (13,188 →
+  22,888), so the median ratio compresses to ~1.03x — at parity, not
+  the clear win the small sizes show. Feed 8×16 KB: 13,372 → 21,154
+  frames/s (+58%, matching Phase 3's best run), ratio 0.50x → 0.59x
+  of the TS decrypt loop, whose own median also rose (26,683 →
+  35,629). No routing change follows (feedBytes already amortises
+  crossings inside Rust); the honest summary is that the retrofit
+  removed the identified return tax — absolute throughput rose on
+  every noise workload — while the 16 KB decrypt/feed ratios on this
+  shared VM remain bounded by the bridge wrapper and the 3–7x
+  round-to-round variance Phase 3 recorded.
+- **Verification (fresh, final state):** R-1 codec parity **243/243**;
+  codec routing all passed (encode thresholds, decode
+  default/forced/raised thresholds, env overrides, injected-error
+  fallback, flag-off); R-2 noise interop **all passed ×3 runs**;
+  R-3 proto parity **620/620** + proto routing all passed; Task 1
+  smoke all passed; cargo release build **zero warnings**; `npm run
+  build` exit 0; full jest **505/505 tests, 36/36 suites** (a clean
+  run — not even the flaky link-preview pair failed). Lint: my first
+  bridge edit introduced 2 prettier errors (repo total 12 vs the 10
+  pre-existing); fixed with the repo formatter scoped to bridge.ts,
+  repo total back to exactly **10 pre-existing errors** in untouched
+  files, none in `src/Hybrid/`.
+- **Shortcomings named, not hidden:** (1) bridge decode still loses
+  everywhere — the ruling stands and is now evidence-backed on the
+  fixed return path; closing the gap would need the flat format
+  itself to change (e.g. a decode that materialises fewer TS
+  objects), which is a design question for a later phase, not a
+  retrofit item. (2) 16 KB noise decrypt/feed ratios remain ~1.0x /
+  ~0.6x on this VM despite absolute gains; quoted ratios should be
+  re-measured on a quieter machine before being cited elsewhere,
+  same caveat as Phase 3. Nothing else is outstanding: no socket
+  call sites were rewired, all flags remain default-off, and this
+  closes Phase 4 shortcoming (3).
+
+## Not done / next
+
+- No push performed (main agent pushes via GitHub API after review).
+- The retrofit is complete: R-1/R-2/R-3 all speak the into-pattern,
+  the R-1 decode ruling stands on new evidence, and the R-2 16 KB
+  shortcoming is re-measured. Next per design: R-4 Signal protocol +
+  LID.

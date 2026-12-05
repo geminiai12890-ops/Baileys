@@ -27,15 +27,24 @@ for (const fn of [
 	'noiseInit',
 	'noiseAuthenticate',
 	'noiseMixIntoKey',
-	'noiseProcessHandshake',
-	'noiseEncrypt',
-	'noiseDecrypt',
+	'noiseProcessHandshakeInto',
+	'noiseEncryptInto',
+	'noiseDecryptInto',
 	'noiseFinishInit',
-	'noiseEncodeFrame',
-	'noiseFeedBytes',
+	'noiseEncodeFrameInto',
+	'noiseFeedBytesInto',
+	'noisePendingSize',
 	'noiseVerifyCertChain'
 ]) {
 	assert.equal(typeof native[fn], 'function', `native must export ${fn}`)
+}
+// The Vec-returning exports were removed in the into-buffer retrofit:
+// returning a Vec through napi costs ~3 us/KB (R-3 measurement). The
+// stateful noise ops cannot be re-run for sizing (counters advance),
+// so a too-small buffer leaves the result stashed in the core and
+// noisePendingSize reports its exact length for the one retry.
+for (const fn of ['noiseProcessHandshake', 'noiseEncrypt', 'noiseDecrypt', 'noiseEncodeFrame', 'noiseFeedBytes']) {
+	assert.equal(native[fn], undefined, `${fn} must be removed (into-pattern only)`)
 }
 assert.equal(typeof bridge.makeNoiseHandlerHybrid, 'function', 'bridge must export makeNoiseHandlerHybrid')
 assert.equal(typeof bridge.verifyNoiseCertificateChainHybrid, 'function', 'bridge must export verifyNoiseCertificateChainHybrid')

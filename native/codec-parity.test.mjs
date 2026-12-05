@@ -12,10 +12,32 @@ const native = require('./index.node')
 const { encodeBinaryNode, decodeBinaryNode, decodeDecompressedBinaryNode } = require('../lib/WABinary/index.js')
 const bridge = require('../lib/Hybrid/bridge.js')
 
-assert.equal(typeof native.encodeNodeStanza, 'function', 'native must export encodeNodeStanza')
-assert.equal(typeof native.decodeNodeStanza, 'function', 'native must export decodeNodeStanza')
+for (const fn of ['encodeNodeStanzaInto', 'encodeNodeStanzaSize', 'decodeNodeStanzaInto', 'decodeNodeStanzaSize']) {
+	assert.equal(typeof native[fn], 'function', `native must export ${fn}`)
+}
+// The Vec-returning exports were removed in the into-buffer retrofit:
+// returning a Vec through napi costs ~3 us/KB (R-3 measurement).
+assert.equal(native.encodeNodeStanza, undefined, 'encodeNodeStanza must be removed (into-pattern only)')
+assert.equal(native.decodeNodeStanza, undefined, 'decodeNodeStanza must be removed (into-pattern only)')
 assert.equal(typeof bridge.flattenNode, 'function', 'bridge must export flattenNode')
 assert.equal(typeof bridge.unflattenNode, 'function', 'bridge must export unflattenNode')
+
+// The R-3 into-contract, as the bridge applies it: caller-provided
+// output buffer, 0 = too small, exact *Size query, one retry.
+const callInto = (intoFn, sizeFn, input, estimate) => {
+	let out = Buffer.alloc(Math.max(estimate, 64))
+	let written = intoFn(input, out)
+	if (written === 0) {
+		out = Buffer.alloc(sizeFn(input))
+		written = intoFn(input, out)
+		assert.ok(written > 0, 'into call must succeed after exact sizing')
+	}
+	return out.subarray(0, written)
+}
+const encodeNodeStanza = (flat) =>
+	callInto((i, o) => native.encodeNodeStanzaInto(i, o), (i) => native.encodeNodeStanzaSize(i), flat, flat.length + 64)
+const decodeNodeStanza = (stanza) =>
+	callInto((i, o) => native.decodeNodeStanzaInto(i, o), (i) => native.decodeNodeStanzaSize(i), stanza, stanza.length * 2 + 1024)
 
 const payload = (n) => new Uint8Array(n).map((_, i) => i % 251)
 const jid = (u) => `${u}@s.whatsapp.net`
@@ -165,14 +187,14 @@ const canonical = (node) => {
 let checked = 0
 for (const [name, node] of Object.entries(fixtures)) {
 	const tsBytes = encodeBinaryNode(node)
-	const rustBytes = Buffer.from(native.encodeNodeStanza(bridge.flattenNode(node)))
+	const rustBytes = Buffer.from(encodeNodeStanza(bridge.flattenNode(node)))
 	assert.deepEqual(rustBytes, tsBytes, `[${name}] Rust encode must equal TS encode byte-for-byte`)
 
 	const tsDecoded = await decodeBinaryNode(tsBytes)
 	const tsDecodedFromRust = await decodeBinaryNode(rustBytes)
 	assert.deepEqual(canonical(tsDecodedFromRust), canonical(tsDecoded), `[${name}] TS decode of Rust bytes must match`)
 
-	const rustDecoded = bridge.unflattenNode(Buffer.from(native.decodeNodeStanza(tsBytes)))
+	const rustDecoded = bridge.unflattenNode(Buffer.from(decodeNodeStanza(tsBytes)))
 	assert.deepEqual(canonical(rustDecoded), canonical(tsDecoded), `[${name}] Rust decode must match TS decode`)
 	checked++
 }
@@ -186,7 +208,7 @@ const interopJid = craft([245, 252, 3, ...Buffer.from('amy'), 0, 2, 0, 9, 3]) //
 const waConstants = require('../lib/WABinary/constants.js')
 for (const [name, bytes] of Object.entries({ fbJid, interopJid })) {
 	const tsDecoded = decodeDecompressedBinaryNode(bytes.subarray(1), waConstants)
-	const rustDecoded = bridge.unflattenNode(Buffer.from(native.decodeNodeStanza(bytes)))
+	const rustDecoded = bridge.unflattenNode(Buffer.from(decodeNodeStanza(bytes)))
 	assert.deepEqual(canonical(rustDecoded), canonical(tsDecoded), `[${name}] Rust decode must match TS decode`)
 	checked++
 }

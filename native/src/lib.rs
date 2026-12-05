@@ -12,7 +12,7 @@ mod proto;
 mod protoschema;
 mod tokens;
 
-use napi::bindgen_prelude::{BigInt, Buffer, Error, Result, Uint8Array};
+use napi::bindgen_prelude::{BigInt, Buffer, Error, Result};
 use napi_derive::napi;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -22,6 +22,16 @@ use std::sync::{Mutex, OnceLock};
 struct ConnectionCore {
     id: u64,
     noise: Option<noise::NoiseState>,
+    /// Output of a stateful noise op whose caller buffer was too small
+    /// (see `noise_into`). Stateful ops cannot be re-run for sizing —
+    /// their counters advance — so the result is stashed here and the
+    /// retry serves it verbatim.
+    pending: Option<PendingOutput>,
+}
+
+struct PendingOutput {
+    kind: u8,
+    data: Vec<u8>,
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, ConnectionCore>> {
@@ -64,7 +74,14 @@ fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 pub fn create_core() -> Result<u64> {
     guard(|| {
         let id = next_id();
-        lock_registry().insert(id, ConnectionCore { id, noise: None });
+        lock_registry().insert(
+            id,
+            ConnectionCore {
+                id,
+                noise: None,
+                pending: None,
+            },
+        );
         Ok(id)
     })
 }
@@ -95,31 +112,62 @@ pub fn ping(id: BigInt, data: Buffer) -> Result<Buffer> {
     })
 }
 
-/// R-1: encode one stanza from its WBF1 flat description (B1: one flat
-/// buffer in, one flat buffer out). Stateless — no core handle needed.
+/// R-1 (retrofitted to the R-3 into-pattern): encode one stanza from
+/// its WBF1 flat description into a caller-provided output buffer;
+/// returns the bytes written, or 0 when `out` is too small (the caller
+/// then asks `encode_node_stanza_size` and retries once). Stateless —
+/// no core handle needed.
 ///
-/// The result is returned as a bindgen `Uint8Array`, NOT as
-/// `Buffer::from(Vec<u8>)`: in napi 2 the by-value `Buffer` return path
-/// leaks the Vec's allocation on every call (measured: ~24 MB RSS per
-/// 1k fanout-64 decodes, linear and GC-proof). The bindgen Uint8Array
-/// conversion attaches a finalizer that reconstructs and drops the Vec,
-/// so V8 reclaims the memory. The TS bridge wraps it with `Buffer.from`.
+/// History: this export originally returned the Vec as a bindgen
+/// `Uint8Array` (the by-value `Buffer::from(Vec)` return leaked, see
+/// the Phase 2 log). R-3 then measured that ANY Vec return through
+/// napi costs ~3 us/KB in conversion, while writing into a
+/// caller-provided Buffer costs ~3 us total at 64 KB — so the
+/// Vec-returning exports were removed and every byte-producing export
+/// now follows the into-pattern.
 #[napi]
-pub fn encode_node_stanza(flat: Buffer) -> Result<napi::bindgen_prelude::Uint8Array> {
+pub fn encode_node_stanza_into(flat: Buffer, out: Buffer) -> Result<u32> {
+    guard(move || {
+        let stanza = codec::encode_node_stanza(&flat).map_err(Error::from_reason)?;
+        if stanza.len() > out.len() {
+            return Ok(0);
+        }
+        let mut out = out;
+        out[..stanza.len()].copy_from_slice(&stanza);
+        Ok(stanza.len() as u32)
+    })
+}
+
+#[napi]
+pub fn encode_node_stanza_size(flat: Buffer) -> Result<u32> {
     guard(move || {
         codec::encode_node_stanza(&flat)
-            .map(napi::bindgen_prelude::Uint8Array::from)
+            .map(|stanza| stanza.len() as u32)
             .map_err(Error::from_reason)
     })
 }
 
 /// R-1: decode one stanza (leading prefix byte included) into its WBF1
-/// flat description for the TS side to unflatten.
+/// flat description in a caller-provided output buffer (same contract
+/// as `encode_node_stanza_into`).
 #[napi]
-pub fn decode_node_stanza(stanza: Buffer) -> Result<napi::bindgen_prelude::Uint8Array> {
+pub fn decode_node_stanza_into(stanza: Buffer, out: Buffer) -> Result<u32> {
+    guard(move || {
+        let flat = codec::decode_node_stanza(&stanza).map_err(Error::from_reason)?;
+        if flat.len() > out.len() {
+            return Ok(0);
+        }
+        let mut out = out;
+        out[..flat.len()].copy_from_slice(&flat);
+        Ok(flat.len() as u32)
+    })
+}
+
+#[napi]
+pub fn decode_node_stanza_size(stanza: Buffer) -> Result<u32> {
     guard(move || {
         codec::decode_node_stanza(&stanza)
-            .map(napi::bindgen_prelude::Uint8Array::from)
+            .map(|flat| flat.len() as u32)
             .map_err(Error::from_reason)
     })
 }
@@ -211,46 +259,6 @@ pub fn noise_mix_into_key(id: BigInt, data: Buffer) -> Result<bool> {
 }
 
 #[napi]
-pub fn noise_process_handshake(
-    id: BigInt,
-    server_ephemeral: Buffer,
-    server_static: Buffer,
-    server_payload: Buffer,
-    noise_private: Buffer,
-    noise_public: Buffer,
-) -> Result<Uint8Array> {
-    let id = id.get_u64().1;
-    guard(move || {
-        with_noise(id, |state| {
-            state
-                .process_handshake(&server_ephemeral, &server_static, &server_payload, &noise_private, &noise_public)
-                .map(Uint8Array::from)
-                .map_err(Error::from_reason)
-        })
-    })
-}
-
-#[napi]
-pub fn noise_encrypt(id: BigInt, data: Buffer) -> Result<Uint8Array> {
-    let id = id.get_u64().1;
-    guard(move || {
-        with_noise(id, |state| {
-            state.encrypt(&data).map(Uint8Array::from).map_err(Error::from_reason)
-        })
-    })
-}
-
-#[napi]
-pub fn noise_decrypt(id: BigInt, data: Buffer) -> Result<Uint8Array> {
-    let id = id.get_u64().1;
-    guard(move || {
-        with_noise(id, |state| {
-            state.decrypt(&data).map(Uint8Array::from).map_err(Error::from_reason)
-        })
-    })
-}
-
-#[napi]
 pub fn noise_finish_init(id: BigInt) -> Result<bool> {
     let id = id.get_u64().1;
     guard(move || {
@@ -261,33 +269,168 @@ pub fn noise_finish_init(id: BigInt) -> Result<bool> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// R-2 byte-producing ops, retrofitted to the R-3 into-pattern: results
+// are written into a caller-provided buffer; the return value is the
+// bytes written, or 0 when the buffer was too small.
+//
+// One adaptation versus the stateless R-3 contract: a noise op cannot
+// be re-run to measure its output size — encrypt/decrypt/handshake
+// advance counters and transcript state, so a second run would produce
+// different bytes (or fail). When the buffer is too small, the op
+// therefore runs ONCE and its result is stashed in the core
+// (`ConnectionCore.pending`); `noise_pending_size` reports the exact
+// length and the retry of the same *Into export serves the stash
+// verbatim (its input arguments are ignored on the retry). Calling a
+// different byte-producing op while a stash is pending is a structured
+// `NOISE_PENDING_MISMATCH` error, never a silent overwrite.
+// ---------------------------------------------------------------------------
+
+const PENDING_HANDSHAKE: u8 = 1;
+const PENDING_ENCRYPT: u8 = 2;
+const PENDING_DECRYPT: u8 = 3;
+const PENDING_ENCODE_FRAME: u8 = 4;
+const PENDING_FEED_BYTES: u8 = 5;
+
+fn pending_kind_name(kind: u8) -> &'static str {
+    match kind {
+        PENDING_HANDSHAKE => "processHandshake",
+        PENDING_ENCRYPT => "encrypt",
+        PENDING_DECRYPT => "decrypt",
+        PENDING_ENCODE_FRAME => "encodeFrame",
+        PENDING_FEED_BYTES => "feedBytes",
+        _ => "unknown",
+    }
+}
+
+fn noise_into(
+    id: u64,
+    kind: u8,
+    out: &mut [u8],
+    produce: impl FnOnce(&mut noise::NoiseState) -> std::result::Result<Vec<u8>, String>,
+) -> Result<u32> {
+    let mut cores = lock_registry();
+    let core = match cores.get_mut(&id) {
+        Some(core) => core,
+        None => {
+            return Err(Error::from_reason(format!(
+                "CORE_NOT_FOUND: no live core with id {id}"
+            )))
+        }
+    };
+    if let Some((pending_kind, pending_len)) = core.pending.as_ref().map(|p| (p.kind, p.data.len())) {
+        if pending_kind != kind {
+            return Err(Error::from_reason(format!(
+                "NOISE_PENDING_MISMATCH: core {id} holds {pending_len} bytes of unconsumed {} output; \
+                 drain it (noisePendingSize + retry of that op) before calling {}",
+                pending_kind_name(pending_kind),
+                pending_kind_name(kind)
+            )));
+        }
+        if out.len() < pending_len {
+            return Ok(0);
+        }
+        let pending = core.pending.take().expect("pending checked above");
+        out[..pending.data.len()].copy_from_slice(&pending.data);
+        return Ok(pending.data.len() as u32);
+    }
+    let state = match &mut core.noise {
+        Some(state) => state,
+        None => {
+            return Err(Error::from_reason(format!(
+                "NOISE_NOT_INITIALIZED: core {id} has no noise state"
+            )))
+        }
+    };
+    let data = produce(state).map_err(Error::from_reason)?;
+    if out.len() < data.len() {
+        core.pending = Some(PendingOutput { kind, data });
+        return Ok(0);
+    }
+    out[..data.len()].copy_from_slice(&data);
+    Ok(data.len() as u32)
+}
+
+/// Exact byte length of the output stashed by a too-small *Into call
+/// on this core, or 0 when nothing is pending.
 #[napi]
-pub fn noise_encode_frame(id: BigInt, data: Buffer) -> Result<Uint8Array> {
+pub fn noise_pending_size(id: BigInt) -> Result<u32> {
     let id = id.get_u64().1;
     guard(move || {
-        with_noise(id, |state| {
-            state.encode_frame(&data).map(Uint8Array::from).map_err(Error::from_reason)
+        let cores = lock_registry();
+        match cores.get(&id) {
+            Some(core) => Ok(core.pending.as_ref().map_or(0, |p| p.data.len() as u32)),
+            None => Err(Error::from_reason(format!(
+                "CORE_NOT_FOUND: no live core with id {id}"
+            ))),
+        }
+    })
+}
+
+#[napi]
+pub fn noise_process_handshake_into(
+    id: BigInt,
+    server_ephemeral: Buffer,
+    server_static: Buffer,
+    server_payload: Buffer,
+    noise_private: Buffer,
+    noise_public: Buffer,
+    out: Buffer,
+) -> Result<u32> {
+    let id = id.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        noise_into(id, PENDING_HANDSHAKE, &mut out, |state| {
+            state.process_handshake(&server_ephemeral, &server_static, &server_payload, &noise_private, &noise_public)
         })
     })
 }
 
-/// Feed raw socket bytes; returns one flat buffer:
+#[napi]
+pub fn noise_encrypt_into(id: BigInt, data: Buffer, out: Buffer) -> Result<u32> {
+    let id = id.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        noise_into(id, PENDING_ENCRYPT, &mut out, |state| state.encrypt(&data))
+    })
+}
+
+#[napi]
+pub fn noise_decrypt_into(id: BigInt, data: Buffer, out: Buffer) -> Result<u32> {
+    let id = id.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        noise_into(id, PENDING_DECRYPT, &mut out, |state| state.decrypt(&data))
+    })
+}
+
+#[napi]
+pub fn noise_encode_frame_into(id: BigInt, data: Buffer, out: Buffer) -> Result<u32> {
+    let id = id.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        noise_into(id, PENDING_ENCODE_FRAME, &mut out, |state| state.encode_frame(&data))
+    })
+}
+
+/// Feed raw socket bytes; writes one flat buffer into `out`:
 /// `u32be frameCount + (u32be len + frame bytes)*` — the bridge splits
 /// it into the frame list (one crossing per chunk, B1).
 #[napi]
-pub fn noise_feed_bytes(id: BigInt, chunk: Buffer) -> Result<Uint8Array> {
+pub fn noise_feed_bytes_into(id: BigInt, chunk: Buffer, out: Buffer) -> Result<u32> {
     let id = id.get_u64().1;
     guard(move || {
-        with_noise(id, |state| {
-            let frames = state.feed_bytes(&chunk).map_err(Error::from_reason)?;
+        let mut out = out;
+        noise_into(id, PENDING_FEED_BYTES, &mut out, |state| {
+            let frames = state.feed_bytes(&chunk)?;
             let total: usize = 4 + frames.iter().map(|f| 4 + f.len()).sum::<usize>();
-            let mut out = Vec::with_capacity(total);
-            out.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+            let mut packed = Vec::with_capacity(total);
+            packed.extend_from_slice(&(frames.len() as u32).to_be_bytes());
             for frame in &frames {
-                out.extend_from_slice(&(frame.len() as u32).to_be_bytes());
-                out.extend_from_slice(frame);
+                packed.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+                packed.extend_from_slice(frame);
             }
-            Ok(Uint8Array::from(out))
+            Ok(packed)
         })
     })
 }

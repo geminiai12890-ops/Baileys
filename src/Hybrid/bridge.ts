@@ -26,8 +26,10 @@ type NativeCoreBindings = {
 	coreCount: () => number
 	ping: (id: bigint, data: Buffer) => Buffer
 	testPanic: (id: bigint) => void
-	encodeNodeStanza?: (flat: Buffer) => Buffer
-	decodeNodeStanza?: (stanza: Buffer) => Buffer
+	encodeNodeStanzaInto?: (flat: Buffer, out: Buffer) => number
+	encodeNodeStanzaSize?: (flat: Buffer) => number
+	decodeNodeStanzaInto?: (stanza: Buffer, out: Buffer) => number
+	decodeNodeStanzaSize?: (stanza: Buffer) => number
 	noiseInit?: (
 		id: bigint,
 		ephemeralPrivate: Buffer,
@@ -39,19 +41,21 @@ type NativeCoreBindings = {
 	) => boolean
 	noiseAuthenticate?: (id: bigint, data: Buffer) => boolean
 	noiseMixIntoKey?: (id: bigint, data: Buffer) => boolean
-	noiseProcessHandshake?: (
+	noiseProcessHandshakeInto?: (
 		id: bigint,
 		serverEphemeral: Buffer,
 		serverStatic: Buffer,
 		serverPayload: Buffer,
 		noisePrivate: Buffer,
-		noisePublic: Buffer
-	) => Buffer
-	noiseEncrypt?: (id: bigint, data: Buffer) => Buffer
-	noiseDecrypt?: (id: bigint, data: Buffer) => Buffer
+		noisePublic: Buffer,
+		out: Buffer
+	) => number
+	noiseEncryptInto?: (id: bigint, data: Buffer, out: Buffer) => number
+	noiseDecryptInto?: (id: bigint, data: Buffer, out: Buffer) => number
 	noiseFinishInit?: (id: bigint) => boolean
-	noiseEncodeFrame?: (id: bigint, data: Buffer) => Buffer
-	noiseFeedBytes?: (id: bigint, chunk: Buffer) => Buffer
+	noiseEncodeFrameInto?: (id: bigint, data: Buffer, out: Buffer) => number
+	noiseFeedBytesInto?: (id: bigint, chunk: Buffer, out: Buffer) => number
+	noisePendingSize?: (id: bigint) => number
 	noiseVerifyCertChain?: (
 		certChain: Buffer,
 		serverStatic: Buffer,
@@ -128,6 +132,35 @@ export const createHybridCore = (module: string): HybridCoreHandle | null => {
 /** Test-only: lets the smoke test prove a Rust panic cannot kill Node. */
 export const __testNativePanic = (coreId: bigint): void => {
 	loadNative()!.testPanic(coreId)
+}
+
+/**
+ * Call a native stateless `*Into` export with a caller-provided output
+ * buffer (the R-3 transit ruling: returning a Vec through napi costs
+ * ~3 us/KB; writing into our buffer costs ~3 us total at 64 KB). First
+ * try uses a size estimate; on a 0 (too small) the exact size is
+ * queried via the matching `*Size` export and the call retried once.
+ * Shared by the codec (R-1 retrofit) and proto (R-3) paths; the
+ * stateful noise ops use `callNoiseInto` in their section instead,
+ * because they cannot be re-run for sizing.
+ */
+const callInto = (
+	intoFn: (input: Buffer, out: Buffer) => number,
+	sizeFn: (input: Buffer) => number,
+	input: Buffer,
+	estimate: number
+): Buffer => {
+	let out = Buffer.allocUnsafe(Math.max(estimate, 64))
+	let written = intoFn(input, out)
+	if (written === 0) {
+		out = Buffer.allocUnsafe(sizeFn(input))
+		written = intoFn(input, out)
+		if (written === 0) {
+			throw new Error('native into-call still reports a too-small buffer after exact sizing')
+		}
+	}
+
+	return out.subarray(0, written)
 }
 
 // ---------------------------------------------------------------------------
@@ -308,17 +341,19 @@ export const getCodecMinBytes = (): number => {
 export type CodecRoutingStats = {
 	rustEncode: number
 	tsEncode: number
+	rustDecode: number
 	tsDecode: number
 	nativeFallbacks: number
 }
 
-const codecStats: CodecRoutingStats = { rustEncode: 0, tsEncode: 0, tsDecode: 0, nativeFallbacks: 0 }
+const codecStats: CodecRoutingStats = { rustEncode: 0, tsEncode: 0, rustDecode: 0, tsDecode: 0, nativeFallbacks: 0 }
 
 export const getCodecRoutingStats = (): CodecRoutingStats => ({ ...codecStats })
 
 export const resetCodecRoutingStats = (): void => {
 	codecStats.rustEncode = 0
 	codecStats.tsEncode = 0
+	codecStats.rustDecode = 0
 	codecStats.tsDecode = 0
 	codecStats.nativeFallbacks = 0
 }
@@ -380,6 +415,25 @@ const estimatedFlatLength = (node: BinaryNode): number => {
  * is below the threshold, the native addon is missing, or the native
  * call fails for any reason.
  */
+/** Native stanza encode through the into-pattern (R-3 retrofit ruling). */
+const nativeEncodeNodeStanza = (flat: Buffer): Buffer => {
+	if (encodeOverrideForTesting) {
+		return encodeOverrideForTesting(flat)
+	}
+
+	const native = loadNative()
+	if (!native?.encodeNodeStanzaInto || !native.encodeNodeStanzaSize) {
+		throw new Error('codec: native encodeNodeStanzaInto unavailable')
+	}
+
+	return callInto(
+		(input, out) => native.encodeNodeStanzaInto!(input, out),
+		input => native.encodeNodeStanzaSize!(input),
+		flat,
+		flat.length + 64
+	)
+}
+
 export const encodeBinaryNodeHybrid = (node: BinaryNode): Buffer => {
 	// Hot path: read the flag directly instead of going through
 	// isHybridEnabled('codec'), whose per-call string building
@@ -387,11 +441,10 @@ export const encodeBinaryNodeHybrid = (node: BinaryNode): Buffer => {
 	// on tiny stanzas. Semantics are identical.
 	if (process.env.BAILEYS_HYBRID_CODEC === '1' && isNativeAvailable()) {
 		const native = loadNative()
-		const encodeFn = encodeOverrideForTesting ?? native?.encodeNodeStanza
-		if (encodeFn) {
+		if (encodeOverrideForTesting || native?.encodeNodeStanzaInto) {
 			try {
 				if (estimatedFlatLength(node) >= getCodecMinBytes()) {
-					const out = Buffer.from(encodeFn(flattenNode(node)))
+					const out = nativeEncodeNodeStanza(flattenNode(node))
 					codecStats.rustEncode++
 					return out
 				}
@@ -407,15 +460,63 @@ export const encodeBinaryNodeHybrid = (node: BinaryNode): Buffer => {
 }
 
 /**
- * Decode is deliberately NOT routed through the bridge (R-1 tidy-up
- * ruling): native-only decode is on par with TS (8,220 vs 7,929 ops/s
- * on fanout-64), but the WBF1 flat transit forces a second tree walk in
- * `unflattenNode`, which made bridge decode slower than TS at every
- * measured size (0.23–0.39x). Decode stays on the TS codec until that
- * transit cost is solved; the native decoder remains available for the
- * parity harness.
+ * Decode threshold, compared against the stanza's encoded byte length.
+ * The R-1 tidy-up ruling kept decode entirely on TS: native-only decode
+ * was on par with TS (8,220 vs 7,929 ops/s on fanout-64), but the WBF1
+ * flat transit forced a second tree walk in `unflattenNode`, which made
+ * bridge decode slower than TS at every measured size (0.23–0.39x).
+ * The into-buffer retrofit re-measured bridge decode with the napi
+ * Vec-return tax removed (bench/codec-decode-bench.mjs): the retrofit
+ * improved bridge decode everywhere (payload-16384 0.03x → 0.14x,
+ * text-1to1 0.24x → 0.60x, fanout-64 0.38x → 0.46x) but it still loses
+ * at every size — the unflatten tree walk, not the return path, is the
+ * dominant cost. The ruling therefore stands and this default stays
+ * `Number.MAX_SAFE_INTEGER` (decode on TS); a finite value would route
+ * stanzas at/above it to Rust. Override with
+ * `BAILEYS_HYBRID_CODEC_DECODE_MIN_BYTES` (0 forces the Rust path,
+ * e.g. for the bench).
+ */
+export const DEFAULT_CODEC_DECODE_MIN_BYTES = Number.MAX_SAFE_INTEGER
+
+export const getCodecDecodeMinBytes = (): number => {
+	const raw = process.env.BAILEYS_HYBRID_CODEC_DECODE_MIN_BYTES
+	if (raw === undefined) {
+		return DEFAULT_CODEC_DECODE_MIN_BYTES
+	}
+
+	const parsed = Number.parseInt(raw, 10)
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_CODEC_DECODE_MIN_BYTES
+}
+
+/**
+ * Decode through Rust when `BAILEYS_HYBRID_CODEC=1` AND the stanza is
+ * at least `getCodecDecodeMinBytes()` bytes long, falling back to the
+ * pure-TS codec when the module is off, the stanza is below the
+ * threshold, the native addon is missing, or the native call fails
+ * for any reason (including the `COMPRESSED:` rejection, which the TS
+ * decoder handles by inflating).
  */
 export const decodeBinaryNodeHybrid = async (stanza: Buffer): Promise<BinaryNode> => {
+	if (process.env.BAILEYS_HYBRID_CODEC === '1' && isNativeAvailable()) {
+		const native = loadNative()
+		if (native?.decodeNodeStanzaInto && native.decodeNodeStanzaSize && stanza.length >= getCodecDecodeMinBytes()) {
+			try {
+				const flat = callInto(
+					(input, out) => native.decodeNodeStanzaInto!(input, out),
+					input => native.decodeNodeStanzaSize!(input),
+					stanza,
+					stanza.length * 2 + 1024
+				)
+				const node = unflattenNode(flat)
+				codecStats.rustDecode++
+				return node
+			} catch {
+				codecStats.nativeFallbacks++
+				// fall through to the TS codec
+			}
+		}
+	}
+
 	codecStats.tsDecode++
 	return decodeBinaryNode(stanza)
 }
@@ -501,7 +602,12 @@ const tryNativeNoiseHandler = (options: HybridNoiseOptions): HybridNoiseHandler 
 	}
 
 	const native = loadNative()
-	if (!native?.noiseInit || !native.noiseProcessHandshake || !native.noiseFeedBytes) {
+	if (
+		!native?.noiseInit ||
+		!native.noiseProcessHandshakeInto ||
+		!native.noiseFeedBytesInto ||
+		!native.noisePendingSize
+	) {
 		return null
 	}
 
@@ -533,10 +639,40 @@ const tryNativeNoiseHandler = (options: HybridNoiseOptions): HybridNoiseHandler 
 	// Buffer.from(uint8array) always copies; socket-side callers hand
 	// us Buffers, so only copy when needed.
 	const asBuffer = (data: Uint8Array): Buffer => (Buffer.isBuffer(data) ? data : Buffer.from(data))
+	// The into-pattern for stateful noise ops (R-3 retrofit): the op
+	// writes into our buffer; on a 0 (too small) the result is already
+	// computed and stashed inside the core — noise ops advance counters
+	// and cannot be re-run for sizing — so the exact size comes from
+	// noisePendingSize and the retry serves the stash verbatim.
+	const callNoiseInto = (intoFn: (out: Buffer) => number, estimate: number): Buffer => {
+		let out = Buffer.allocUnsafe(Math.max(estimate, 64))
+		let written = intoFn(out)
+		if (written === 0) {
+			const size = native.noisePendingSize!(id)
+			if (size === 0) {
+				throw new Error('noise: native into-call reported a too-small buffer but no pending output exists')
+			}
+
+			out = Buffer.allocUnsafe(size)
+			written = intoFn(out)
+			if (written === 0) {
+				throw new Error('noise: native into-call still reports a too-small buffer after exact sizing')
+			}
+		}
+
+		return out.subarray(0, written)
+	}
+
+	// Upper bound of the one-time intro header prefixed to the first
+	// frame (ED variant: 2 + 1 + 1 + 3 + routing + header), used only
+	// as the first-try estimate for encodeFrame.
+	const introUpperBound = (options.routingInfo ? 7 + options.routingInfo.length : 0) + options.NOISE_HEADER.length
 	return {
 		isNative: true,
-		encrypt: plaintext => Buffer.from(native.noiseEncrypt!(id, asBuffer(plaintext))),
-		decrypt: ciphertext => Buffer.from(native.noiseDecrypt!(id, asBuffer(ciphertext))),
+		encrypt: plaintext =>
+			callNoiseInto(out => native.noiseEncryptInto!(id, asBuffer(plaintext), out), plaintext.length + 16),
+		decrypt: ciphertext =>
+			callNoiseInto(out => native.noiseDecryptInto!(id, asBuffer(ciphertext), out), ciphertext.length),
 		authenticate: data => {
 			native.noiseAuthenticate!(id, asBuffer(data))
 		},
@@ -544,21 +680,29 @@ const tryNativeNoiseHandler = (options: HybridNoiseOptions): HybridNoiseHandler 
 			native.noiseMixIntoKey!(id, asBuffer(data))
 		},
 		processHandshake: ({ serverHello }, noiseKey) =>
-			Buffer.from(
-				native.noiseProcessHandshake!(
-					id,
-					asBuffer(serverHello.ephemeral),
-					asBuffer(serverHello.static),
-					asBuffer(serverHello.payload),
-					asBuffer(noiseKey.private),
-					asBuffer(noiseKey.public)
-				)
+			callNoiseInto(
+				out =>
+					native.noiseProcessHandshakeInto!(
+						id,
+						asBuffer(serverHello.ephemeral),
+						asBuffer(serverHello.static),
+						asBuffer(serverHello.payload),
+						asBuffer(noiseKey.private),
+						asBuffer(noiseKey.public),
+						out
+					),
+				noiseKey.public.length + 16
 			),
 		finishInit: () => {
 			native.noiseFinishInit!(id)
 		},
-		encodeFrame: data => Buffer.from(native.noiseEncodeFrame!(id, asBuffer(data))),
-		feedBytes: chunk => splitFedFrames(Buffer.from(native.noiseFeedBytes!(id, asBuffer(chunk)))),
+		encodeFrame: data =>
+			callNoiseInto(
+				out => native.noiseEncodeFrameInto!(id, asBuffer(data), out),
+				introUpperBound + 3 + data.length + 16
+			),
+		feedBytes: chunk =>
+			splitFedFrames(callNoiseInto(out => native.noiseFeedBytesInto!(id, asBuffer(chunk), out), chunk.length + 4096)),
 		destroy: () => {
 			native.destroyCore(id)
 		}
@@ -1374,32 +1518,6 @@ export const __setProtoEncodeForTesting = (fn: ((flat: Buffer) => Buffer) | null
  * unknown fields), else through protobufjs. Falls back to protobufjs
  * on any native error.
  */
-/**
- * Call a native `*Into` export with a caller-provided output buffer
- * (the R-3 transit ruling: returning a Vec through napi costs ~3 us/KB;
- * writing into our buffer costs ~3 us total at 64 KB). First try uses
- * a size estimate; on a 0 (too small) the exact size is queried and
- * the call retried once.
- */
-const callInto = (
-	intoFn: (input: Buffer, out: Buffer) => number,
-	sizeFn: (input: Buffer) => number,
-	input: Buffer,
-	estimate: number
-): Buffer => {
-	let out = Buffer.allocUnsafe(Math.max(estimate, 64))
-	let written = intoFn(input, out)
-	if (written === 0) {
-		out = Buffer.allocUnsafe(sizeFn(input))
-		written = intoFn(input, out)
-		if (written === 0) {
-			throw new Error('proto: native into-call still reports a too-small buffer after exact sizing')
-		}
-	}
-
-	return out.subarray(0, written)
-}
-
 const nativeEncodeProto = (flat: Buffer): Buffer => {
 	const native = loadNative()
 	if (!native?.protoEncodeInto || !native.protoEncodeSize) {

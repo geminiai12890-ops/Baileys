@@ -1,7 +1,10 @@
-// R-1 tidy-up: routing tests for the size-thresholded hybrid codec.
-// Encode routes to Rust only at/above the measured crossover (flattened
-// WBF1 bytes >= BAILEYS_HYBRID_CODEC_MIN_BYTES, default 512); decode
-// always stays on the TS codec. Run after `npm run build`:
+// R-1 tidy-up + into-buffer retrofit: routing tests for the
+// size-thresholded hybrid codec. Encode routes to Rust only at/above
+// the measured crossover (flattened WBF1 bytes >=
+// BAILEYS_HYBRID_CODEC_MIN_BYTES, default 512); decode routes to Rust
+// only at/above BAILEYS_HYBRID_CODEC_DECODE_MIN_BYTES, whose default
+// keeps decode on the TS codec unless the retrofit measurement moves
+// it. Run after `npm run build`:
 //   node native/codec-routing.test.mjs
 process.env.BAILEYS_HYBRID_CODEC = '1'
 import assert from 'node:assert'
@@ -52,14 +55,35 @@ stats = getCodecRoutingStats()
 assert.equal(stats.rustEncode, 1, 'large node must route to Rust')
 assert.equal(stats.tsEncode, 0, 'large node must not use TS encode')
 
-// 3. decode always TS path (even for a large stanza), result equals TS decode
+// 3. decode stays on the TS path under the default decode threshold
+// (MAX_SAFE_INTEGER — the R-1 ruling), even for a large stanza
 resetCodecRoutingStats()
 const stanza = encodeBinaryNode(fanout64)
 const decoded = await decodeBinaryNodeHybrid(stanza)
 assert.deepEqual(decoded, await decodeBinaryNode(stanza), 'decode result must equal TS decode')
 stats = getCodecRoutingStats()
 assert.equal(stats.tsDecode, 1, 'decode must count as TS decode')
-assert.equal(stats.rustEncode, 0, 'decode must not touch the native codec')
+assert.equal(stats.rustDecode, 0, 'decode must not route to Rust under the default threshold')
+assert.equal(stats.rustEncode, 0, 'decode must not touch the native encoder')
+
+// 3b. decode threshold override 0 -> decode routes to Rust, and the
+// decoded tree re-encodes to the exact original stanza bytes
+process.env.BAILEYS_HYBRID_CODEC_DECODE_MIN_BYTES = '0'
+resetCodecRoutingStats()
+const rustDecoded = await decodeBinaryNodeHybrid(stanza)
+assert.ok(encodeBinaryNode(rustDecoded).equals(stanza), 'Rust decode must round-trip to the original stanza')
+stats = getCodecRoutingStats()
+assert.equal(stats.rustDecode, 1, 'decode threshold 0 must route decode to Rust')
+assert.equal(stats.tsDecode, 0, 'decode threshold 0 must not use the TS decoder')
+
+// 3c. decode threshold above the stanza size -> decode stays on TS
+process.env.BAILEYS_HYBRID_CODEC_DECODE_MIN_BYTES = '999999999'
+resetCodecRoutingStats()
+await decodeBinaryNodeHybrid(stanza)
+stats = getCodecRoutingStats()
+assert.equal(stats.tsDecode, 1, 'raised decode threshold must keep decode on TS')
+assert.equal(stats.rustDecode, 0)
+delete process.env.BAILEYS_HYBRID_CODEC_DECODE_MIN_BYTES
 
 // 4. threshold env override: lowering it routes the small node to Rust
 process.env.BAILEYS_HYBRID_CODEC_MIN_BYTES = '10'
