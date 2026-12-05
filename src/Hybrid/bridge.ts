@@ -127,14 +127,29 @@ const loadNative = (): NativeCoreBindings | null => {
 		return cachedNative
 	}
 
-	try {
-		const require = createRequire(import.meta.url)
-		// lib/Hybrid/bridge.js -> <repo>/native/index.node
-		const nativePath = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'native', 'index.node')
-		cachedNative = require(nativePath) as NativeCoreBindings
-	} catch {
-		cachedNative = null
+	const require = createRequire(import.meta.url)
+	// lib/Hybrid/bridge.js -> <package root>/native/...
+	const nativeDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'native')
+	// Resolution order: a locally built addon first (native/index.node,
+	// produced by native/build.sh or copied there by the postinstall
+	// script), then the bundled prebuild for this platform/arch
+	// (native/prebuilds/<platform>-<arch>/index.node). If neither loads,
+	// every hybrid path silently stays on the stock TS implementation.
+	const candidates = [
+		join(nativeDir, 'index.node'),
+		join(nativeDir, 'prebuilds', `${process.platform}-${process.arch}`, 'index.node')
+	]
+
+	for (const candidate of candidates) {
+		try {
+			cachedNative = require(candidate) as NativeCoreBindings
+			return cachedNative
+		} catch {
+			// try the next candidate
+		}
 	}
+
+	cachedNative = null
 
 	return cachedNative
 }
