@@ -39,6 +39,58 @@ to `native/index.node`, where `src/Hybrid/bridge.ts` loads it).
   cross-decode structural parity vs protobufjs, incl. unknown fields)
   and `native/proto-routing.test.mjs`.
 
+- R-4 (`src/signal.rs`): Signal protocol (Double Ratchet 1:1 +
+  Sender Keys for groups) and the LID mapping cache, built on
+  **wacore-libsignal 0.7.0** (crates.io, MIT, pinned `=0.7.0`, with
+  its `legacy-session-interop` feature) — the whatsapp-rust
+  workspace's Signal implementation, adopted after a bidirectional
+  wire-interop spike against Baileys' JS libsignal (see
+  IMPLEMENTATION_LOG Phase 5). All operations cross the bridge as one
+  generic call (`signalCallInto`: op name + JSON header + raw bytes,
+  into-pattern envelope out). State lives in the `ConnectionCore`;
+  persistence is a transactional mutation batch
+  (`exportMutations`/`ackMutations`) the TS side writes through its
+  SignalKeyStore — the TS store remains the source of truth (§12).
+  Gated in TS by `BAILEYS_HYBRID_SIGNAL=1`
+  (`createSignalHybridCore`), default off; no call sites rewired.
+  Proven by `native/signal-interop.test.mjs` (19 checks: cross
+  ratchet conversations both directions, out-of-order delivery,
+  pre-key bootstrap, session import/export round trips, sender keys
+  incl. a late joiner, identity change, mutation shape) and
+  `native/signal-state.test.mjs` (sender-key record round trips,
+  LID bound, flag-off contract).
+
+## R-4 rulings worth knowing
+
+- **Legacy session conversion is an operational projection, not
+  byte-exact.** wacore's `into_legacy_session_v1_operational` rebuilds
+  a JS-libsignal v1 record that continues the conversation; it does
+  not reproduce the original record byte-for-byte (chain ordering /
+  closed-session bookkeeping may differ). Sessions imported from TS
+  keep working in both directions (proven), but do not diff records.
+- **Sender-key records do NOT go through `into_components()`.** That
+  API fast-forwards the sender chain to wacore's counter-lease
+  ceiling (a persistence optimisation for wacore's own store),
+  exporting an iteration far ahead of the next message; TS peers then
+  reject real messages as "old counter". The bridge converts via
+  `SenderKeyRecord::serialize()`/`deserialize()` plus a minimal
+  protobuf wire walk of `SenderKeyRecordStructure`, which preserves
+  the true next iteration.
+- **Decrypt deletes the consumed one-time pre-key in the core** (the
+  wacore decrypt API returns `consumed_prekey_id` and leaves deletion
+  to the caller, mirroring Baileys) and reports it as a `null`
+  mutation in the next batch.
+- **Identity semantics are enforced at op level, exactly as TS:**
+  a pkmsg whose remote identity differs from the stored one wipes
+  the session for that address and reports `identityChanged: true`;
+  a matching identity reports `false` (TOFU otherwise).
+- **The LID cache is hard-bounded FIFO, no timers** (the issue #2090
+  anti-pattern was unbounded TTL caches): default max 10,000
+  entries, override `BAILEYS_HYBRID_SIGNAL_LID_MAX`.
+- **No key material is logged anywhere** in the module (GHSA
+  libsignal 6.0.1 baseline); errors carry op names and protocol
+  error strings only.
+
 ## R-3 rulings worth knowing
 
 - **waproto was assessed and rejected for this bridge** (spike against

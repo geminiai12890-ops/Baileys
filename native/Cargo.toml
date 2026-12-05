@@ -18,6 +18,21 @@ hmac = "0.12"
 hkdf = "0.12"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 curve25519-dalek = "4"
+# R-4 (Signal): wacore-libsignal is the design's adopted Signal path
+# (whatsapp-rust workspace, MIT; wire-interop with Baileys' JS libsignal
+# proven by spike before adoption — see IMPLEMENTATION_LOG.md Phase 5).
+# The official signalapp libsignal is rejected by the design (AGPL-3.0).
+# legacy-session-interop models the exact v1 SessionRecord layout that
+# Baileys' JS libsignal persists, which is what makes state import /
+# export batches possible without a format translation of our own.
+wacore-libsignal = { version = "=0.7.0", features = ["legacy-session-interop"] }
+futures = "0.3"
+async-trait = "0.1"
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+bytes = "1"
 
 [build-dependencies]
 napi-build = "2"

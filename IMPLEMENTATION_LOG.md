@@ -688,3 +688,182 @@ same scripts and methodology, run back-to-back in this session).
   the R-1 decode ruling stands on new evidence, and the R-2 16 KB
   shortcoming is re-measured. Next per design: R-4 Signal protocol +
   LID.
+
+## Phase 5 — R-4 Signal protocol + LID in Rust
+
+Skills: executing-plans (phase completed incl. all in-phase follow-ups
+before reporting, per Jev's standing rule), test-driven-development
+(interop harness written first, watched failing on the missing
+`createSignalHybridCore` export), systematic-debugging (the
+borrow-split fixes in the op dispatch; the sender-key counter-lease
+export bug, root-caused to `into_components()` semantics in the
+wacore source), verification-before-completion (all numbers and test
+outcomes below are fresh runs in this session).
+
+- **Adoption assessment (spike, evidence-based): wacore-libsignal
+  ADOPTED.** Pinned `wacore-libsignal = "=0.7.0"` from crates.io
+  (MIT; the whatsapp-rust workspace's Signal implementation — the
+  design §10 path; the official signalapp libsignal remains rejected
+  per design: AGPL-3.0 + incompatible records, and was not used as a
+  dependency). Decisive evidence: (1) the crate ships a complete
+  `legacy-session-interop` Cargo feature modelling the decoded legacy
+  libsignal **SessionRecord v1** layout — exactly the format Baileys'
+  JS libsignal persists in its session store — with
+  `LegacySessionRecordV1::from_indexed_sessions`,
+  `into_session_record(...)` and
+  `SessionRecord::into_legacy_session_v1_operational`;
+  (2) a bidirectional wire spike (scratch crate, since removed)
+  proved live interop with the repo's JS libsignal before any bridge
+  code was written: Rust pkmsg → JS decrypt, JS pkmsg (type 3) →
+  Rust decrypt, Rust reply (msg) → JS decrypt, all with identical
+  plaintexts. Supporting crates added, all MIT/MIT-Apache and pinned
+  via Cargo.lock: futures 0.3, async-trait 0.1, rand 0.10 (required —
+  wacore's rng traits target rand 0.10; 0.9 lacks `make_rng`),
+  serde/serde_json 1, base64 0.22, bytes 1. No other library was
+  needed; the sender-key wire conversion uses a small std-only
+  protobuf walk (below).
+- **Bridge surface (deliverable 1):** one generic into-pattern export
+  `signalCallInto(id, op, headerJson, data, out)` — the R-3 ruling
+  applied from the start, no Vec-returning exports. Envelope out:
+  `u32be headerLen + header JSON + raw bytes`; a too-small buffer
+  stashes the result in the core (`PENDING_SIGNAL`) and the retry is
+  served verbatim via the existing `noisePendingSize` mechanism, a
+  different op against a pending stash → `SIGNAL_PENDING_MISMATCH`.
+  Ops: bootstrap, import, bundle (process pre-key bundle), encrypt,
+  decrypt, skdm_create, group_encrypt, skdm_process, group_decrypt,
+  export, ack, lid_learn, lid_resolve, lid_resolve_rev. TS side:
+  `createSignalHybridCore()` in `src/Hybrid/bridge.ts`, gated by
+  `BAILEYS_HYBRID_SIGNAL=1`, returns `null` when the flag is off or
+  the native export is missing (pure-TS repository stays the path).
+  Fallback ruling (mirrors R-2): the choice is made at core creation,
+  never mid-conversation; op failures on a live core surface as
+  structured errors rather than silently switching implementations
+  with divergent state. No existing call sites rewired.
+- **State model / B3:** all Signal state lives in the
+  `ConnectionCore` (in-core stores implementing the wacore store
+  traits over HashMaps). Every store records the keys it touches;
+  `exportMutations` renders the pending batch in SignalKeyStore
+  shapes — sessions as legacy v1 JSON objects, sender keys as
+  `SenderKeyStateStructure[]`, identities as Buffers, pre-keys with
+  `null` for deletions (`set` with `null` = delete preserved) — and
+  only `ackMutations` clears the batch, so a batch is not considered
+  persisted until the TS side has written it (persist-before-
+  considered-persisted). The TS store remains the portable source of
+  truth (§12); no Rust-side store was introduced in this phase.
+  Write-back key ids pass through the TS store layer unchanged; the
+  7.0.2 filename sanitisation (`/` `\` → `__`, `:` → `-`) lives in
+  `use-multi-file-auth-state`'s `fixFileName`, which every mutation
+  written through that store passes through — the bridge itself
+  writes no files.
+- **§11 bindings honoured:** no session/signal key material in logs
+  or errors anywhere in the module (errors carry op names + protocol
+  error strings only; GHSA libsignal 6.0.1 baseline). The retry /
+  getMessage contract is untouched — the bridge surface contains no
+  message-retrieval-for-retry helper, by design (out of scope, as
+  the brief permitted). Identity semantics preserved exactly: pkmsg
+  carrying a different remote identity wipes that address's session
+  and reports `identityChanged: true`; matching identity reports
+  `false`; TOFU otherwise (proven in harness scenario F). Decrypt
+  deletes the consumed one-time pre-key in-core (wacore returns
+  `consumed_prekey_id` and leaves deletion to the caller, mirroring
+  Baileys) and the deletion appears in the next mutation batch as
+  `preKeys[id] = null` (harness scenario G).
+- **LID (deliverable 2):** PN↔LID learn/resolve/reverse at bridge
+  level over a hard-bounded FIFO cache — default max **10,000**
+  entries, env override `BAILEYS_HYBRID_SIGNAL_LID_MAX`, **no
+  timers** (issue #2090's unbounded TTL caches are the anti-pattern
+  this replaces). Resolve returns the known/unknown split so the TS
+  side can fall back to its USync query for misses, mirroring
+  `LIDMappingStore`'s contract. Bound proven with max=3 in
+  `native/signal-state.test.mjs`.
+- **Legacy conversion rulings (honest residues):** (a) Export of a
+  session record is wacore's *operational projection*
+  (`into_legacy_session_v1_operational`), not a byte-exact v1
+  record: the projected record continues the conversation in JS
+  libsignal (proven both directions), but chain bookkeeping may be
+  re-based — do not diff records byte-for-byte. (b) **Sender-key
+  records must not use `into_components()`**: that API fast-forwards
+  the sender chain to wacore's counter-lease ceiling (measured:
+  iteration 64 after a single message), and a TS peer holding such a
+  record rejects the sender's real next messages as "old counter".
+  The bridge converts via `SenderKeyRecord::serialize()` /
+  `deserialize()` plus a minimal std-only protobuf wire walk of
+  `SenderKeyRecordStructure`, preserving the true next iteration;
+  round trips in both directions are proven in
+  `native/signal-state.test.mjs`. (c) Observed TS-side behaviour,
+  recorded for parity awareness: the JS repository's group encrypt
+  advances the sender chain by **2** per message (iterations 0, 2,
+  4, …); the Rust path advances by 1. Wire-compatible (receivers
+  step to the arriving iteration) and interop is proven, but the
+  iteration sequences differ.
+- **Interop proof (deliverable 3, TDD):**
+  `native/signal-interop.test.mjs` — **19/19 checks**: Rust→TS and
+  TS→Rust pre-key bootstrap, two-way ratchet conversations,
+  out-of-order delivery with skipped keys in both directions,
+  TS session record imported into Rust continuing as `msg`, Rust
+  session exported into the TS store via `keys.set({session})` and
+  continued by TS, sender keys both directions incl. a late joiner
+  (SKDM after 2 messages, decrypts the next), LID learn/resolve/
+  reverse with known/unknown split, identity change reporting,
+  mutation batch shape. `native/signal-state.test.mjs` — **4/4**:
+  flag-off returns null, sender-key record export Rust→TS store and
+  import TS store→Rust (conversation continues both times), LID
+  hard bound. Byte-level ciphertext equality is not required and was
+  not asserted (Signal is randomised); correctness = cross-decrypt
+  success + identical plaintext + compatible state advance.
+- **Bench (deliverable 4)** — `bench/signal-bench.mjs`, median of 3,
+  fixed counts per run (ratchet state is stateful; JS libsignal
+  refuses counters >2000 ahead of the receiver, so time-window loops
+  would strand the decrypt side):
+
+  | payload | path | JS libsignal ops/s | Rust bridge ops/s | ratio |
+  |---|---|---|---|---|
+  | 32 B | 1:1 encrypt | 1,655 | 85,331 | 51.6x |
+  | 32 B | 1:1 decrypt | 426 | 5,936 | 13.9x |
+  | 32 B | group encrypt | 43 | 26,499 | 616x |
+  | 32 B | group decrypt | 21 | 14,380 | 685x |
+  | 1024 B | 1:1 encrypt | 1,942 | 68,559 | 35.3x |
+  | 1024 B | 1:1 decrypt | 409 | 5,794 | 14.2x |
+  | 1024 B | group encrypt | 40 | 19,648 | 491x |
+  | 1024 B | group decrypt | 21 | 10,167 | 484x |
+
+  **Caveat, stated plainly:** the JS column is the full Baileys
+  repository path over `useMultiFileAuthState` — every op pays a
+  store transaction with file I/O, which dominates (group ops at
+  ~20–45 ops/s are store-bound, not crypto-bound). The Rust column
+  is in-core state with batched write-back (the B3 design), so the
+  ratios mostly measure per-op persistence vs batching, not raw
+  cryptography. That is the design's intended win, but the numbers
+  must not be cited as crypto speedups.
+- **Verification (deliverable 5), all fresh:** signal interop
+  **19/19**, signal state **4/4**, R-1 codec parity **243/243** +
+  codec routing, R-2 noise interop **all passed**, R-3 proto parity
+  **620/620** + proto routing, Task 1 smoke **all passed**; cargo
+  release build **zero warnings**; `npm run build` exit 0; full jest
+  via `npm test` **505/505 tests, 36/36 suites**. (A bare `npx jest`
+  run fails 32 suites on WAProto ESM loading — that is the wrong
+  invocation; the repo's test script uses
+  `node --experimental-vm-modules`, under which everything passes.
+  Recorded so nobody re-chases it.) Lint: repo total remains exactly
+  the **10 pre-existing errors** in untouched files, none in
+  `src/Hybrid/` (bridge.ts is eslint-ignored, as in prior phases).
+- **Shortcomings named, not hidden:** (1) The legacy session export
+  is an operational projection, not byte-exact (ruling (a) above) —
+  acceptable for the store contract, but a future phase that wants
+  record-level diffing must revisit it. (2) The bench's JS column is
+  bound to the multi-file store; a DB-backed TS store would narrow
+  the ratios considerably — the comparison to cite is "repository as
+  Baileys ships it vs bridge as designed", nothing stronger.
+  (3) PQXDH / Kyber pre-key bundles are out of scope (`UsePQRatchet::No`),
+  matching Baileys' current JS behaviour; if Baileys adopts PQXDH,
+  the bundle op must be revisited. Nothing else is outstanding: no
+  socket call sites were rewired, the flag remains default-off, and
+  the spike scratch crate was deleted.
+
+## Not done / next
+
+- No push performed (main agent pushes via GitHub API after review).
+- Phase 5 / R-4 is complete: wacore-libsignal adopted and proven
+  interoperable in both directions for sessions and sender keys, LID
+  cache bounded, §11 bindings honoured. Next per design: R-5 media
+  crypto.

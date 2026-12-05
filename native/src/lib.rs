@@ -10,6 +10,7 @@ mod codec;
 mod noise;
 mod proto;
 mod protoschema;
+mod signal;
 mod tokens;
 
 use napi::bindgen_prelude::{BigInt, Buffer, Error, Result};
@@ -22,6 +23,7 @@ use std::sync::{Mutex, OnceLock};
 struct ConnectionCore {
     id: u64,
     noise: Option<noise::NoiseState>,
+    signal: Option<signal::SignalState>,
     /// Output of a stateful noise op whose caller buffer was too small
     /// (see `noise_into`). Stateful ops cannot be re-run for sizing —
     /// their counters advance — so the result is stashed here and the
@@ -79,6 +81,7 @@ pub fn create_core() -> Result<u64> {
             ConnectionCore {
                 id,
                 noise: None,
+                signal: None,
                 pending: None,
             },
         );
@@ -299,6 +302,7 @@ fn pending_kind_name(kind: u8) -> &'static str {
         PENDING_DECRYPT => "decrypt",
         PENDING_ENCODE_FRAME => "encodeFrame",
         PENDING_FEED_BYTES => "feedBytes",
+        PENDING_SIGNAL => "signalCall",
         _ => "unknown",
     }
 }
@@ -490,6 +494,83 @@ pub fn proto_decode_size(type_name: String, wire: Buffer) -> Result<u32> {
         proto::decode_message(&type_name, &wire)
             .map(|flat| flat.len() as u32)
             .map_err(Error::from_reason)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// R-4: Signal protocol + LID. One generic entry point: an op name, a
+// JSON header buffer and a raw data buffer cross once (B1); the answer
+// is an envelope (u32be header length + header JSON + raw bytes) written
+// into the caller's buffer (into-pattern). Signal ops are stateful and
+// cannot be re-run for sizing, so a too-small buffer stashes the
+// result in the core exactly like the noise ops: `noise_pending_size`
+// reports its length and the retry of `signal_call_into` serves it
+// verbatim. All state lives in the core (B2); persistence leaves only
+// through the export/ack mutation-batch ops (B3).
+// ---------------------------------------------------------------------------
+
+const PENDING_SIGNAL: u8 = 6;
+
+#[napi]
+pub fn signal_call_into(
+    id: BigInt,
+    op: String,
+    header: Buffer,
+    data: Buffer,
+    out: Buffer,
+) -> Result<u32> {
+    let id = id.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        let mut cores = lock_registry();
+        let core = match cores.get_mut(&id) {
+            Some(core) => core,
+            None => {
+                return Err(Error::from_reason(format!(
+                    "CORE_NOT_FOUND: no live core with id {id}"
+                )))
+            }
+        };
+        if let Some(pending) = &core.pending {
+            if pending.kind != PENDING_SIGNAL {
+                return Err(Error::from_reason(format!(
+                    "SIGNAL_PENDING_MISMATCH: core {id} holds unconsumed {} output; drain it first",
+                    pending_kind_name(pending.kind)
+                )));
+            }
+            if out.len() < pending.data.len() {
+                return Ok(0);
+            }
+            let pending = core.pending.take().expect("pending checked above");
+            out[..pending.data.len()].copy_from_slice(&pending.data);
+            return Ok(pending.data.len() as u32);
+        }
+        let header_json: serde_json::Value =
+            serde_json::from_slice(&header).map_err(|e| {
+                Error::from_reason(format!("SIGNAL_BAD_INPUT: header is not valid JSON: {e}"))
+            })?;
+        let state = core
+            .signal
+            .get_or_insert_with(signal::SignalState::new);
+        let output = signal::signal_call(state, &op, &header_json, &data)
+            .map_err(Error::from_reason)?;
+        let header_bytes = serde_json::to_vec(&output.header).map_err(|e| {
+            Error::from_reason(format!("SIGNAL_INTERNAL: header encode: {e}"))
+        })?;
+        let total = 4 + header_bytes.len() + output.data.len();
+        let mut envelope = Vec::with_capacity(total);
+        envelope.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+        envelope.extend_from_slice(&header_bytes);
+        envelope.extend_from_slice(&output.data);
+        if out.len() < envelope.len() {
+            core.pending = Some(PendingOutput {
+                kind: PENDING_SIGNAL,
+                data: envelope,
+            });
+            return Ok(0);
+        }
+        out[..envelope.len()].copy_from_slice(&envelope);
+        Ok(envelope.len() as u32)
     })
 }
 

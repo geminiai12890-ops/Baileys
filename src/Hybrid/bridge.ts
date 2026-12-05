@@ -66,6 +66,7 @@ type NativeCoreBindings = {
 	protoEncodeSize?: (flat: Buffer) => number
 	protoDecodeInto?: (typeName: string, wire: Buffer, out: Buffer) => number
 	protoDecodeSize?: (typeName: string, wire: Buffer) => number
+	signalCallInto?: (id: bigint, op: string, header: Buffer, data: Buffer, out: Buffer) => number
 }
 
 let cachedNative: NativeCoreBindings | null | undefined
@@ -1617,4 +1618,311 @@ export const __protoNativeDecodeForTesting = (typeName: string, wire: Buffer): P
 	const obj = nativeDecodeProto(typeName, wire)
 	protoStats.rustDecode++
 	return obj
+}
+
+// ---------------------------------------------------------------------------
+// R-4: Signal protocol (Double Ratchet + Sender Keys) and LID mapping,
+// backed by wacore-libsignal inside the Rust core.
+//
+// Boundary shape (B1/B2/B3): one generic native call per operation —
+// an op name, a JSON header buffer (keys, addresses, state batches)
+// and one raw data buffer (plaintext/ciphertext). Signal state lives
+// in the core; persistence leaves ONLY through exportMutations() as a
+// batch in Baileys store formats (session = libsignal v1 record JSON,
+// sender-key = SenderKeyStateStructure[], identity-key = raw bytes,
+// pre-key deletions = null, lid-mapping = pn -> lid), and is only
+// considered persisted after ackMutations() (the TS-5 commit point).
+//
+// Fallback ruling (mirrors R-2): when the flag is off or the native
+// module is missing, createSignalHybridCore returns null and callers
+// use the TS repository — the fallback decision is made at core
+// creation, never mid-conversation, because switching ratchet
+// implementations mid-stream would diverge state. Op failures on a
+// live core surface as structured native errors.
+// ---------------------------------------------------------------------------
+
+export type SignalAddressInput = {
+	name: string
+	device: number
+}
+
+export type SignalKeyPairInput = {
+	publicKey: Buffer
+	privateKey: Buffer
+}
+
+export type SignalBootstrapInput = {
+	identityKeyPair: SignalKeyPairInput
+	registrationId: number
+	signedPreKey: {
+		keyId: number
+		keyPair: SignalKeyPairInput
+		signature: Buffer
+	}
+	preKeys: {
+		keyId: number
+		keyPair: SignalKeyPairInput
+	}[]
+}
+
+export type SignalBundleInput = {
+	registrationId: number
+	identityKey: Buffer
+	signedPreKey: {
+		keyId: number
+		publicKey: Buffer
+		signature: Buffer
+	}
+	preKey?: {
+		keyId: number
+		publicKey: Buffer
+	}
+}
+
+/** State batch in Baileys store formats (import direction). */
+export type SignalStateBatch = {
+	sessions?: { [address: string]: unknown }
+	senderKeys?: { [name: string]: unknown[] }
+	identities?: { [address: string]: Buffer }
+}
+
+/** Pending mutation batch in Baileys store formats (export direction). */
+export type SignalMutations = {
+	sessions: { [address: string]: unknown | null }
+	senderKeys: { [name: string]: unknown[] | null }
+	identities: { [address: string]: Buffer | null }
+	preKeys: { [keyId: string]: null }
+	lidMappings: { [pnUser: string]: string | null }
+}
+
+export type HybridSignalCore = {
+	readonly coreId: bigint
+	bootstrap: (input: SignalBootstrapInput) => void
+	importState: (batch: SignalStateBatch) => void
+	processBundle: (address: SignalAddressInput, bundle: SignalBundleInput) => void
+	encrypt: (address: SignalAddressInput, data: Buffer) => { type: 'pkmsg' | 'msg'; ciphertext: Buffer }
+	decrypt: (
+		address: SignalAddressInput,
+		type: 'pkmsg' | 'msg',
+		ciphertext: Buffer
+	) => { plaintext: Buffer; identityChanged: boolean }
+	createSkdm: (groupId: string, author: SignalAddressInput) => Buffer
+	encryptGroup: (groupId: string, author: SignalAddressInput, data: Buffer) => Buffer
+	processSkdm: (groupId: string, author: SignalAddressInput, skdm: Buffer) => void
+	decryptGroup: (groupId: string, author: SignalAddressInput, ciphertext: Buffer) => Buffer
+	exportMutations: () => SignalMutations
+	ackMutations: () => void
+	lidLearn: (pairs: { pn: string; lid: string }[]) => void
+	lidResolve: (pns: string[]) => { resolved: { pn: string; lid: string }[]; unknown: string[] }
+	lidResolveReverse: (lids: string[]) => { resolved: { pn: string; lid: string }[]; unknown: string[] }
+	destroy: () => boolean
+}
+
+const b64encode = (b: Uint8Array): string => Buffer.from(b).toString('base64')
+const b64decode = (s: string): Buffer => Buffer.from(s, 'base64')
+
+const keyPairToJson = (kp: SignalKeyPairInput): { publicKey: string; privateKey: string } => ({
+	publicKey: b64encode(kp.publicKey),
+	privateKey: b64encode(kp.privateKey)
+})
+
+/** SenderKeyStateStructure[] with Uint8Array fields -> base64 JSON shape the Rust side consumes. */
+const senderStructuresToJson = (structures: unknown[]): unknown[] =>
+	structures.map(s => {
+		const st = s as {
+			senderKeyId: number
+			senderChainKey: { iteration: number; seed: Uint8Array }
+			senderSigningKey: { public: Uint8Array; private?: Uint8Array }
+			senderMessageKeys: { iteration: number; seed: Uint8Array }[]
+		}
+		return {
+			senderKeyId: st.senderKeyId,
+			senderChainKey: { iteration: st.senderChainKey.iteration, seed: b64encode(st.senderChainKey.seed) },
+			senderSigningKey: {
+				public: b64encode(st.senderSigningKey.public),
+				private: st.senderSigningKey.private ? b64encode(st.senderSigningKey.private) : null
+			},
+			senderMessageKeys: (st.senderMessageKeys || []).map(mk => ({
+				iteration: mk.iteration,
+				seed: b64encode(mk.seed)
+			}))
+		}
+	})
+
+/** Base64 JSON sender-key structures (Rust export) -> SenderKeyStateStructure[] with Buffer fields. */
+const senderStructuresFromJson = (structures: unknown[]): unknown[] =>
+	structures.map(s => {
+		const st = s as {
+			senderKeyId: number
+			senderChainKey: { iteration: number; seed: string }
+			senderSigningKey: { public: string; private: string | null }
+			senderMessageKeys: { iteration: number; seed: string }[]
+		}
+		return {
+			senderKeyId: st.senderKeyId,
+			senderChainKey: { iteration: st.senderChainKey.iteration, seed: b64decode(st.senderChainKey.seed) },
+			senderSigningKey: {
+				public: b64decode(st.senderSigningKey.public),
+				...(st.senderSigningKey.private ? { private: b64decode(st.senderSigningKey.private) } : {})
+			},
+			senderMessageKeys: (st.senderMessageKeys || []).map(mk => ({
+				iteration: mk.iteration,
+				seed: b64decode(mk.seed)
+			}))
+		}
+	})
+
+/**
+ * Create a Signal hybrid core, or `null` when the module is disabled
+ * (flag off / native missing) — the caller then uses the TS repository.
+ */
+export const createSignalHybridCore = (): HybridSignalCore | null => {
+	if (process.env.BAILEYS_HYBRID_SIGNAL !== '1' || !isNativeAvailable()) {
+		return null
+	}
+
+	const native = loadNative()
+	if (!native?.signalCallInto || !native.noisePendingSize) {
+		return null
+	}
+
+	const coreId = native.createCore()
+
+	const call = (op: string, header: object, data: Buffer): { header: Record<string, unknown>; data: Buffer } => {
+		const headerBuf = Buffer.from(JSON.stringify(header), 'utf8')
+		let out = Buffer.allocUnsafe(Math.max(data.length + headerBuf.length + 4096, 8192))
+		let written = native.signalCallInto!(coreId, op, headerBuf, data, out)
+		if (written === 0) {
+			const size = native.noisePendingSize!(coreId)
+			if (!size) {
+				throw new Error(`signal op ${op}: native reported a too-small buffer but no pending output`)
+			}
+
+			out = Buffer.allocUnsafe(size)
+			written = native.signalCallInto!(coreId, op, headerBuf, data, out)
+			if (written === 0) {
+				throw new Error(`signal op ${op}: native retry still reports a too-small buffer`)
+			}
+		}
+
+		const envelope = out.subarray(0, written)
+		const headerLen = envelope.readUInt32BE(0)
+		const headerJson = JSON.parse(envelope.subarray(4, 4 + headerLen).toString('utf8')) as Record<string, unknown>
+		return { header: headerJson, data: Buffer.from(envelope.subarray(4 + headerLen)) }
+	}
+
+	const core: HybridSignalCore = {
+		coreId,
+		bootstrap: input => {
+			call(
+				'bootstrap',
+				{
+					identityKeyPair: keyPairToJson(input.identityKeyPair),
+					registrationId: input.registrationId,
+					signedPreKey: {
+						keyId: input.signedPreKey.keyId,
+						keyPair: keyPairToJson(input.signedPreKey.keyPair),
+						signature: b64encode(input.signedPreKey.signature)
+					},
+					preKeys: input.preKeys.map(pk => ({ keyId: pk.keyId, keyPair: keyPairToJson(pk.keyPair) }))
+				},
+				Buffer.alloc(0)
+			)
+		},
+		importState: batch => {
+			const header: Record<string, unknown> = {}
+			if (batch.sessions) {
+				header.sessions = batch.sessions
+			}
+
+			if (batch.identities) {
+				header.identities = Object.fromEntries(
+					Object.entries(batch.identities).map(([addr, key]) => [addr, b64encode(key)])
+				)
+			}
+
+			if (batch.senderKeys) {
+				header.senderKeys = Object.fromEntries(
+					Object.entries(batch.senderKeys).map(([name, structures]) => [name, senderStructuresToJson(structures)])
+				)
+			}
+
+			call('import', header, Buffer.alloc(0))
+		},
+		processBundle: (address, bundle) => {
+			call(
+				'bundle',
+				{
+					address,
+					bundle: {
+						registrationId: bundle.registrationId,
+						identityKey: b64encode(bundle.identityKey),
+						signedPreKey: {
+							keyId: bundle.signedPreKey.keyId,
+							publicKey: b64encode(bundle.signedPreKey.publicKey),
+							signature: b64encode(bundle.signedPreKey.signature)
+						},
+						...(bundle.preKey
+							? { preKey: { keyId: bundle.preKey.keyId, publicKey: b64encode(bundle.preKey.publicKey) } }
+							: {})
+					}
+				},
+				Buffer.alloc(0)
+			)
+		},
+		encrypt: (address, data) => {
+			const { header, data: ciphertext } = call('encrypt', { address }, data)
+			return { type: header.type as 'pkmsg' | 'msg', ciphertext }
+		},
+		decrypt: (address, type, ciphertext) => {
+			const { header, data: plaintext } = call('decrypt', { address, type }, ciphertext)
+			return { plaintext, identityChanged: header.identityChanged === true }
+		},
+		createSkdm: (groupId, author) => call('skdm_create', { groupId, author }, Buffer.alloc(0)).data,
+		encryptGroup: (groupId, author, data) => call('group_encrypt', { groupId, author }, data).data,
+		processSkdm: (groupId, author, skdm) => {
+			call('skdm_process', { groupId, author }, skdm)
+		},
+		decryptGroup: (groupId, author, ciphertext) => call('group_decrypt', { groupId, author }, ciphertext).data,
+		exportMutations: () => {
+			const { header } = call('export', {}, Buffer.alloc(0))
+			const sessions = (header.sessions || {}) as { [address: string]: unknown | null }
+			const senderKeysRaw = (header.senderKeys || {}) as { [name: string]: unknown[] | null }
+			const senderKeys: { [name: string]: unknown[] | null } = {}
+			for (const [name, structures] of Object.entries(senderKeysRaw)) {
+				senderKeys[name] = structures === null ? null : senderStructuresFromJson(structures)
+			}
+
+			const identitiesRaw = (header.identities || {}) as { [address: string]: string | null }
+			const identities: { [address: string]: Buffer | null } = {}
+			for (const [addr, key] of Object.entries(identitiesRaw)) {
+				identities[addr] = key === null ? null : b64decode(key)
+			}
+
+			return {
+				sessions,
+				senderKeys,
+				identities,
+				preKeys: (header.preKeys || {}) as { [keyId: string]: null },
+				lidMappings: (header.lidMappings || {}) as { [pnUser: string]: string | null }
+			}
+		},
+		ackMutations: () => {
+			call('ack', {}, Buffer.alloc(0))
+		},
+		lidLearn: pairs => {
+			call('lid_learn', { pairs }, Buffer.alloc(0))
+		},
+		lidResolve: pns => {
+			const { header } = call('lid_resolve', { pns }, Buffer.alloc(0))
+			return header as unknown as { resolved: { pn: string; lid: string }[]; unknown: string[] }
+		},
+		lidResolveReverse: lids => {
+			const { header } = call('lid_resolve_rev', { lids }, Buffer.alloc(0))
+			return header as unknown as { resolved: { pn: string; lid: string }[]; unknown: string[] }
+		},
+		destroy: () => native.destroyCore(coreId)
+	}
+
+	return core
 }
