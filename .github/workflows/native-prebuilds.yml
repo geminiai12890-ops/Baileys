@@ -1,0 +1,80 @@
+name: Native Prebuilds
+
+# Builds the hybrid Rust addon for the supported platform/arch matrix
+# and attaches each binary to the GitHub release as
+# baileys-native-<platform>-<arch>.node. The committed
+# native/prebuilds/linux-x64/index.node covers the primary platform;
+# this workflow extends coverage at release time. Release assets are
+# for distribution convenience — the npm package resolves prebuilds
+# from native/prebuilds/ inside the package itself.
+#
+# NOTE: this workflow has not been executed in CI yet (authored
+# 2026-12-06); the verified path is the committed linux-x64 prebuild.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.target_name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_name: linux-x64
+            runner: ubuntu-22.04
+            artifact: libbaileys_native.so
+            # Portable baseline: x86-64-v2 (2008+ CPUs) plus explicit
+            # AES/SHA codegen so the aes/sha2 crates emit hardware
+            # paths instead of software fallbacks.
+            rustflags: '-C target-cpu=x86-64-v2 -C target-feature=+aes,+sha,+pclmulqdq'
+          - target_name: linux-arm64
+            runner: ubuntu-24.04-arm
+            artifact: libbaileys_native.so
+            rustflags: ''
+          - target_name: darwin-x64
+            runner: macos-13
+            artifact: libbaileys_native.dylib
+            rustflags: '-C target-cpu=x86-64-v2 -C target-feature=+aes,+sha,+pclmulqdq'
+          - target_name: darwin-arm64
+            runner: macos-14
+            artifact: libbaileys_native.dylib
+            rustflags: ''
+          - target_name: win32-x64
+            runner: windows-latest
+            artifact: baileys_native.dll
+            rustflags: '-C target-cpu=x86-64-v2 -C target-feature=+aes,+sha,+pclmulqdq'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build addon
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          cd native
+          cargo build --release
+          mkdir -p ../prebuild-out
+          cp "target/release/${{ matrix.artifact }}" "../prebuild-out/baileys-native-${{ matrix.target_name }}.node"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baileys-native-${{ matrix.target_name }}
+          path: prebuild-out/baileys-native-${{ matrix.target_name }}.node
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "prebuild-out/baileys-native-${{ matrix.target_name }}.node" --clobber
