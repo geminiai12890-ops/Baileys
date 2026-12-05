@@ -72,6 +72,55 @@ to `native/index.node`, where `src/Hybrid/bridge.ts` loads it).
   sizes, chunked round trips with random boundaries, the full MAC
   failure taxonomy).
 
+- R-6 (`src/history.rs`): history-sync processing — streaming zlib
+  inflate (flate2/miniz_oxide) + streaming HistorySync wire parse +
+  the extraction `processHistoryMessage` performs, emitted to TS in
+  bounded batches. Gated in TS by `BAILEYS_HYBRID_HISTORY=1`
+  (`processHistorySyncHybrid`, async), default off, TS fallback; no
+  call sites rewired. Proven by `native/history-parity.test.mjs`
+  (26 checks: equivalence against the TS pipeline on fixtures built
+  through WAProto + zlib, batch caps, the full error taxonomy) and
+  benched by `bench/history-bench.mjs`.
+
+## R-6 rulings worth knowing
+
+- **Nothing whole is ever materialised.** Not the inflated blob
+  (64 KiB inflate chunks), not the HistorySync tree (the parser
+  holds at most one top-level field), not the result (batches are
+  capped at 500 records / 1 MiB by default, the record queue behind
+  them at 16 MiB — a caller that feeds without draining gets
+  `HISTORY_BACKPRESSURE`, design rule B7). The anti-pattern is issue
+  #2954's 1.58 GB offline-drain peak.
+- **The zip-bomb guard is a hard cap on total inflated bytes**
+  (default 256 MiB, `maxInflatedBytes`): exceeding it fails with
+  `HISTORY_TOO_LARGE`, never a partial result.
+- **Extraction semantics live half in Rust, half in the bridge.**
+  Rust derives what needs the whole conversation (LID/PN mapping
+  branches, `lastMessageRecvTimestamp`, stub contacts, the
+  `messages`-stripped conversation bytes); the bridge decodes each
+  record's original wire bytes with protobufjs and applies the
+  remaining object-level expressions verbatim. Output deep-equals
+  `processHistoryMessage`'s, quirks included (verified in the
+  parity harness, incl. the falsy-timestamp overwrite rule and the
+  absent-syncType protobuf default).
+- **The bridge function is async and yields** between feed slices
+  (16 KiB compressed by default — measured: 256 KiB slices parse in
+  one ~95 ms segment) and between batch pulls, so no single segment
+  can pin the event loop the way `inflateSync` + a full-tree decode
+  does. Bench (12.4 MB inflated, 80k messages): wall ≈ parity,
+  peak RSS −15% (sync-attributable delta −23%), worst timer drift
+  ~140 ms vs ~500 ms for the TS path on this VM — better, but NOT
+  the design's <20 ms p99 gate; the residual is GC over the output
+  objects themselves, which any equivalent implementation must
+  materialise for the consumer.
+- **Verdict taxonomy:** `HISTORY_INFLATE` (zlib corrupt/truncated),
+  `HISTORY_PROTO` (wire malformed — including a HistorySyncMsg with
+  no message, where TS throws a bare TypeError), `HISTORY_TOO_LARGE`,
+  `HISTORY_BACKPRESSURE`. A failed session is poisoned: later calls
+  re-report the same verdict. Bytes after the zlib stream's end are
+  ignored (zlib trailer semantics; `inflateSync` behaves the same
+  on the single-stream blobs WhatsApp sends).
+
 ## R-5 rulings worth knowing
 
 - **MAC verification is not optional.** There is no flag, parameter

@@ -34,6 +34,12 @@ wacore-libsignal = { version = "=0.7.0", features = ["legacy-session-interop"] }
 futures = "0.3"
 async-trait = "0.1"
 rand = "0.10"
+# R-6 (history sync): streaming zlib inflate. flate2 (rust-lang,
+# MIT OR Apache-2.0, default miniz_oxide pure-Rust backend — no C
+# toolchain dependency) is the established Rust zlib binding; writing
+# an inflate by hand would be exactly the hand-rolled-primitive risk
+# the design forbids. Resolved version is pinned by Cargo.lock.
+flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"

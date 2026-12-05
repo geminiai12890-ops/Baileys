@@ -7,6 +7,7 @@
 //! - Errors are codes, not panics: `CORE_NOT_FOUND`, `PANIC`.
 
 mod codec;
+mod history;
 mod media;
 mod noise;
 mod proto;
@@ -27,6 +28,8 @@ struct ConnectionCore {
     signal: Option<signal::SignalState>,
     /// R-5 media streaming sessions, keyed by a session id handed to TS.
     media_sessions: std::collections::HashMap<u64, media::MediaSession>,
+    /// R-6 history-sync processors, keyed by a session id handed to TS.
+    history_sessions: std::collections::HashMap<u64, history::HistorySession>,
     /// Output of a stateful noise op whose caller buffer was too small
     /// (see `noise_into`). Stateful ops cannot be re-run for sizing —
     /// their counters advance — so the result is stashed here and the
@@ -86,6 +89,7 @@ pub fn create_core() -> Result<u64> {
                 noise: None,
                 signal: None,
                 media_sessions: std::collections::HashMap::new(),
+                history_sessions: std::collections::HashMap::new(),
                 pending: None,
             },
         );
@@ -302,6 +306,7 @@ const PENDING_MEDIA_ENC_UPDATE: u8 = 7;
 const PENDING_MEDIA_DEC_UPDATE: u8 = 8;
 const PENDING_MEDIA_ENC_FINISH: u8 = 9;
 const PENDING_MEDIA_DEC_FINISH: u8 = 10;
+const PENDING_HISTORY_BATCH: u8 = 11;
 
 fn pending_kind_name(kind: u8) -> &'static str {
     match kind {
@@ -315,6 +320,7 @@ fn pending_kind_name(kind: u8) -> &'static str {
         PENDING_MEDIA_DEC_UPDATE => "mediaDecryptUpdate",
         PENDING_MEDIA_ENC_FINISH => "mediaEncryptFinish",
         PENDING_MEDIA_DEC_FINISH => "mediaDecryptFinish",
+        PENDING_HISTORY_BATCH => "historyNextBatch",
         _ => "unknown",
     }
 }
@@ -948,6 +954,151 @@ pub fn media_session_destroy(id: BigInt, session: BigInt) -> Result<bool> {
         let mut cores = lock_registry();
         match cores.get_mut(&id) {
             Some(core) => Ok(core.media_sessions.remove(&session).is_some()),
+            None => Err(Error::from_reason(format!(
+                "CORE_NOT_FOUND: no live core with id {id}"
+            ))),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// R-6: history-sync processor sessions (see native/src/history.rs).
+// Feed compressed chunks, pull bounded batch frames out — the same
+// session + stash discipline as R-5's media sessions. A batch frame
+// whose caller buffer is too small is stashed in the core and served
+// verbatim by the retry (noisePendingSize reports its length).
+// ---------------------------------------------------------------------------
+
+fn with_history_session<T>(
+    id: u64,
+    session: u64,
+    f: impl FnOnce(&mut history::HistorySession) -> std::result::Result<T, String>,
+) -> Result<T> {
+    let mut cores = lock_registry();
+    let core = match cores.get_mut(&id) {
+        Some(core) => core,
+        None => {
+            return Err(Error::from_reason(format!(
+                "CORE_NOT_FOUND: no live core with id {id}"
+            )))
+        }
+    };
+    let state = match core.history_sessions.get_mut(&session) {
+        Some(state) => state,
+        None => {
+            return Err(Error::from_reason(format!(
+                "HISTORY_SESSION_NOT_FOUND: core {id} has no history session {session}"
+            )))
+        }
+    };
+    f(state).map_err(Error::from_reason)
+}
+
+/// Begin a history-sync processor session on this core. A 0 for any
+/// cap selects the documented default in history.rs.
+#[napi]
+pub fn history_begin(
+    id: BigInt,
+    max_inflated_bytes: u32,
+    batch_max_records: u32,
+    batch_max_bytes: u32,
+    queue_max_bytes: u32,
+) -> Result<u64> {
+    let id = id.get_u64().1;
+    guard(move || {
+        let session_id = next_id();
+        let session = history::HistorySession::new(
+            max_inflated_bytes as u64,
+            batch_max_records as usize,
+            batch_max_bytes as usize,
+            queue_max_bytes as usize,
+        );
+        let mut cores = lock_registry();
+        match cores.get_mut(&id) {
+            Some(core) => {
+                core.history_sessions.insert(session_id, session);
+                Ok(session_id)
+            }
+            None => Err(Error::from_reason(format!(
+                "CORE_NOT_FOUND: no live core with id {id}"
+            ))),
+        }
+    })
+}
+
+/// Feed one compressed chunk; returns true once the zlib stream ended.
+#[napi]
+pub fn history_feed(id: BigInt, session: BigInt, chunk: Buffer) -> Result<bool> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || with_history_session(id, session, |state| state.feed(&chunk)))
+}
+
+/// Finish input: completes the zlib stream and the wire parse.
+#[napi]
+pub fn history_finish(id: BigInt, session: BigInt) -> Result<bool> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || with_history_session(id, session, |state| state.finish()))
+}
+
+/// `{ready, drained}` JSON for the bridge's drain loop.
+#[napi]
+pub fn history_status(id: BigInt, session: BigInt) -> Result<String> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        with_history_session(id, session, |state| {
+            state.check_status()?;
+            Ok(state.status_json())
+        })
+    })
+}
+
+/// Write the next batch frame into `out`; 0 with a pending stash =
+/// retry with a bigger buffer (noisePendingSize), 0 without = no
+/// batch ready yet (ask history_status).
+#[napi]
+pub fn history_next_batch_into(id: BigInt, session: BigInt, out: Buffer) -> Result<u32> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        let mut cores = lock_registry();
+        let core = match cores.get_mut(&id) {
+            Some(core) => core,
+            None => {
+                return Err(Error::from_reason(format!(
+                    "CORE_NOT_FOUND: no live core with id {id}"
+                )))
+            }
+        };
+        if let Some(written) = serve_pending(core, PENDING_HISTORY_BATCH, &mut out)? {
+            return Ok(written);
+        }
+        let state = match core.history_sessions.get_mut(&session) {
+            Some(state) => state,
+            None => {
+                return Err(Error::from_reason(format!(
+                    "HISTORY_SESSION_NOT_FOUND: core {id} has no history session {session}"
+                )))
+            }
+        };
+        match state.next_frame().map_err(Error::from_reason)? {
+            Some(data) => Ok(stash_or_write(core, PENDING_HISTORY_BATCH, &mut out, data)),
+            None => Ok(0),
+        }
+    })
+}
+
+#[napi]
+pub fn history_session_destroy(id: BigInt, session: BigInt) -> Result<bool> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut cores = lock_registry();
+        match cores.get_mut(&id) {
+            Some(core) => Ok(core.history_sessions.remove(&session).is_some()),
             None => Err(Error::from_reason(format!(
                 "CORE_NOT_FOUND: no live core with id {id}"
             ))),

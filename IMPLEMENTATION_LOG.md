@@ -1023,10 +1023,149 @@ this session).
   outstanding: no socket/media call sites were rewired (by design),
   the flag remains default-off.
 
+## Phase 7 — R-6 history-sync processor in Rust
+
+Status: complete (TDD: harness written first, watched failing on the
+missing bridge exports; then Rust processor + bridge section to
+green; bench; full fresh verification below).
+
+Skills applied: executing-plans, test-driven-development (harness
+first, RED confirmed), systematic-debugging (napi borrow split in
+the parser; bench RSS contamination traced to in-child fixture
+generation; event-loop segment analysis by slice-size probe),
+verification-before-completion (fresh full suite below).
+
+Scope: the CPU/memory burst path only — compressed blob bytes in
+(the blob arrives decrypted via the R-5 path conceptually), the
+processHistoryMessage-shaped result out. No call sites rewired;
+`downloadHistory` / messages-recv untouched.
+
+What was built:
+
+- `native/src/history.rs`: a `HistorySession` per core with three
+  bounded stages. (1) Streaming zlib inflate via flate2 (see crate
+  evaluation) in 64 KiB output chunks, with a hard cap on TOTAL
+  inflated bytes (default 256 MiB, configurable) — the zip-bomb
+  guard. (2) A streaming HistorySync wire parser reusing the R-3
+  wire primitives (varint/length framing, skip rules): it buffers
+  at most one incomplete top-level field, never recurses into
+  message content (message wire bytes pass through opaquely; the
+  conversation walk is fixed-depth), and tolerates fields arriving
+  before syncType by deferring conversations/pushnames until the
+  type is known — protobufjs decodes the whole message before TS
+  reads syncType, so field order must not matter. A syncType that
+  never arrives resolves to the protobuf default 0
+  (INITIAL_BOOTSTRAP) at finish. (3) The extraction
+  processHistoryMessage performs: per-conversation LID/PN mapping
+  branches (incl. the PN recovered from the first outgoing message's
+  userReceipt), lastMessageRecvTimestamp under TS's exact falsy
+  rule, BIZ_PRIVACY_MODE stub contacts, and the conversation bytes
+  with the `messages` field stripped at the wire level.
+- Bounded batches out (B7): records queue under a byte cap
+  (default 16 MiB; feeding without draining →
+  HISTORY_BACKPRESSURE), batch frames are capped at 500 records /
+  1 MiB (defaults), frame = u32be headerLen + header JSON + raw
+  record payloads, delivered via the into-buffer + stash discipline
+  (new pending kind 11). A single record larger than the byte cap
+  travels alone — progress is always possible.
+- Bridge (`processHistorySyncHybrid`, gated by
+  BAILEYS_HYBRID_HISTORY=1, default off, null → TS fallback):
+  deliberately ASYNC, unlike the other bridge entry points — it
+  yields to the event loop between feed slices and between batch
+  pulls. Feed slices default to 16 KiB compressed (measured: a
+  256 KiB slice inflates to ~3.4 MB and parses in one ~95 ms
+  segment; 16 KiB keeps segments in the ~20–30 ms class at equal
+  or better wall time; 4 KiB loses to per-call overhead). The
+  bridge decodes each record's original wire bytes with protobufjs
+  and applies the remaining object-level expressions verbatim
+  (contact construction, first-message `chat.messages`, mapping
+  order: direct mappings before per-chat mappings).
+- Error taxonomy (thrown, never masked by fallback — R-3/R-5
+  precedent): HISTORY_INFLATE (corrupt/truncated zlib, incl. empty
+  input), HISTORY_PROTO (invalid wire type, truncated field, a
+  HistorySyncMsg with no message field), HISTORY_TOO_LARGE,
+  HISTORY_BACKPRESSURE, HISTORY_SESSION_NOT_FOUND. A failed session
+  is poisoned and re-reports its verdict.
+
+Crate evaluation (Jev's library rule — one genuine obstacle):
+hand-writing a zlib inflater is exactly the kind of error-prone,
+security-adjacent code the rule exists to avoid, and the design
+names inflate as a library concern. **flate2 =1.1.11 adopted**
+(rust-lang organisation, MIT OR Apache-2.0, the standard Rust
+compression crate, actively maintained), default features =
+miniz_oxide 0.9.1 backend (pure Rust; no zlib-ng C build). No other
+crate added; the wire parser reuses R-3's in-crate primitives.
+
+Equivalence (native/history-parity.test.mjs, 26 checks, all
+passing): fixtures built through the TS pipeline itself (WAProto
+encode + zlib deflate) and compared, canonicalised deep-equal,
+against `processHistoryMessage(HistorySync.decode(inflateSync(blob)))`.
+Covered: flag-off null contract; empty; bootstrap; a rich RECENT
+fixture hitting every mapping branch + stub contacts + the falsy
+timestamp rule; the same fixture fed in 97-byte slices; PUSH_NAME;
+FULL + pastParticipants; INITIAL_STATUS_V3 (conversations ignored,
+mappings kept); absent syncType (protobuf default); 120-level
+nested message content; large fixture 1,500 chats × 12 messages =
+18,000 messages under default caps (41 batches, record cap holds)
+and tight caps (50 records / 8 KiB — both caps hold); adversarial:
+truncated zlib, empty input, invalid wire type, truncated
+length-delimited field, inflated bomb over a 1 MiB cap
+(HISTORY_TOO_LARGE; the same blob passes under the default cap),
+and queue backpressure.
+
+Bench (bench/history-bench.mjs; fixture 4,000 conversations ×
+20 messages = 80,000 messages, 12.4 MB inflated / ~0.9 MB
+compressed; each run a fresh child process, median-of-3, two
+independent bench runs in agreement):
+
+- TS pipeline (inflateSync + full decode + processHistoryMessage):
+  wall ~490–510 ms, peak RSS ~237 MB (sync-attributable delta
+  ~155 MB), worst 5 ms-timer drift ~490–510 ms — i.e. the event
+  loop is blocked for essentially the entire run, as designed
+  against.
+- Rust bridge: wall ~515–540 ms (≈ parity, slightly slower),
+  peak RSS ~201 MB (delta ~119 MB; −15% total peak, −23% on the
+  sync-attributable delta), 177 batches, worst timer drift
+  ~140–150 ms (3.4× lower).
+- Honest read: the design predicted sync peak −60–80%; at this
+  fixture size that does NOT materialise, because the output itself
+  (80k decoded message objects the consumer requires) dominates
+  both paths equally and the intermediates saved (inflated buffer
+  + full HistorySync tree) are a minority share. The structural
+  wins are real — no whole-tree materialisation anywhere, bounded
+  batches/queues, a 3.4× lower worst lag — but the headline RSS
+  percentage would need a much larger sync (where intermediates
+  dominate) and is NOT claimed from this measurement.
+
+Verification (fresh, this phase): history parity 26/26; codec
+parity 243/243; codec routing; noise interop; proto parity
+620/620; proto routing; signal interop 19/19; signal state 4/4;
+media parity 10 groups; Task 1 smoke; cargo build zero warnings;
+`npm run build` exit 0; full jest 505/505.
+
+Shortcomings named, not hidden: (1) The event-loop gate is NOT met
+on this VM: worst drift ~140 ms vs the design's <20 ms p99 target.
+Segments are bounded and yield-driven by construction, and the
+residual is dominated by GC over the output objects (which any
+equivalent implementation must materialise) plus cold-JIT decode
+in the first batches; a per-account p99 under real multi-account
+load remains a Phase 9 measurement, not a claim. (2) Wall time is
+parity, not a win — per-record protobufjs decode on the TS side is
+the shared bottleneck (the R-3 ruling's combined-op payoff is only
+partially realised here: Rust avoided the tree, not the per-message
+decode, because output equivalence requires protobufjs-shaped
+objects). (3) Documented divergences, all fail-or-equivalent:
+HistorySyncMsg without a message → HISTORY_PROTO where TS throws a
+bare TypeError; invalid UTF-8 in string fields is lossy-decoded
+like protobufjs's reader; bytes after the zlib stream end are
+ignored. (4) Real history sync remains unmeasurable without a live
+account (Phase 0 note stands); all fixtures are synthetic by
+construction. Nothing else outstanding: flag default-off, no call
+sites rewired.
+
 ## Not done / next
 
 - No push performed (main agent pushes via GitHub API after review).
-- Phase 6 / R-5 is complete: media crypto in Rust with byte-identical
-  encryption, the full MAC verdict taxonomy, chunked streaming with
-  flat memory, and §11's non-skippable MAC verification. Next per
-  design: R-6 history sync processor.
+- Phase 7 / R-6 is complete: streaming history-sync processing in
+  Rust with bounded batches and backpressure, equivalence-proven
+  against the TS pipeline. Next per design: R-7 app-state sync.

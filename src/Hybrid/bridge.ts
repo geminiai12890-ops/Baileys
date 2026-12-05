@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { proto } from '../../WAProto/index.js'
 import { MEDIA_HKDF_KEY_MAPPING, type MediaType } from '../Defaults/index.js'
-import type { KeyPair, NoiseCertificateRoot } from '../Types/index.js'
+import type { Chat, Contact, KeyPair, LIDMapping, NoiseCertificateRoot, WAMessage } from '../Types/index.js'
 import type { ILogger } from '../Utils/logger.js'
 import { makeNoiseHandler, verifyNoiseCertificateChain } from '../Utils/noise-handler.js'
 import { type BinaryNode, decodeBinaryNode, encodeBinaryNode } from '../WABinary/index.js'
@@ -80,6 +80,18 @@ type NativeCoreBindings = {
 	mediaEncryptFinishInto?: (id: bigint, session: bigint, out: Buffer) => number
 	mediaDecryptFinishInto?: (id: bigint, session: bigint, out: Buffer) => number
 	mediaSessionDestroy?: (id: bigint, session: bigint) => boolean
+	historyBegin?: (
+		id: bigint,
+		maxInflatedBytes: number,
+		batchMaxRecords: number,
+		batchMaxBytes: number,
+		queueMaxBytes: number
+	) => bigint
+	historyFeed?: (id: bigint, session: bigint, chunk: Buffer) => boolean
+	historyFinish?: (id: bigint, session: bigint) => boolean
+	historyStatus?: (id: bigint, session: bigint) => string
+	historyNextBatchInto?: (id: bigint, session: bigint, out: Buffer) => number
+	historySessionDestroy?: (id: bigint, session: bigint) => boolean
 }
 
 let cachedNative: NativeCoreBindings | null | undefined
@@ -2286,5 +2298,330 @@ export const createMediaDecryptorHybrid = (
 			}
 		},
 		destroy: () => handle.destroy()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// R-6: history-sync processor.
+//
+// - The whole burst path runs in Rust (native/src/history.rs):
+//   streaming zlib inflate (total inflated bytes capped — the
+//   zip-bomb guard), a streaming HistorySync wire parse, and the
+//   extraction processHistoryMessage performs. Neither the inflated
+//   blob nor the decoded HistorySync tree is ever materialised here.
+// - TS receives BOUNDED batches: each batch frame carries at most
+//   `batchMaxRecords` records and `batchMaxBytes` bytes (defaults
+//   500 / 1 MiB, enforced in Rust), and the record queue behind them
+//   is capped too (B7 backpressure — feed throws HISTORY_BACKPRESSURE
+//   if the caller feeds without draining; this bridge drains after
+//   every feed slice, so a well-behaved caller never sees it).
+// - Record payloads are the original wire bytes of each submessage,
+//   decoded here with the same protobufjs decoders the TS pipeline
+//   uses; derived data (LID mappings, lastMessageRecvTimestamp,
+//   stub contacts) travels as JSON meta in the batch header. The
+//   reassembled result is shape-identical to processHistoryMessage's
+//   return value.
+// - The function is async and yields to the event loop between feed
+//   slices and batch drains, so no single native call or decode
+//   burst can pin the loop the way inflateSync + a full-tree decode
+//   does on the TS path (the design's event-loop-lag gate).
+// - Gated by BAILEYS_HYBRID_HISTORY=1, default off: returns null
+//   when disabled, and the caller then runs the TS pipeline.
+//   Native HISTORY_* verdicts (corrupt blob, oversize, backpressure)
+//   are thrown, never masked by a fallback — the decision is made
+//   before processing starts, never mid-stream (R-3/R-4 precedent).
+// ---------------------------------------------------------------------------
+
+export type ProcessedHistoryHybrid = {
+	chats: Chat[]
+	contacts: Contact[]
+	messages: WAMessage[]
+	lidPnMappings: LIDMapping[]
+	pastParticipants: proto.PastParticipants[]
+	syncType: number
+	/** protobufjs decodes an absent optional uint32 as null; TS passes it through verbatim. */
+	progress: number | null
+}
+
+export type HistoryProcessOptions = {
+	/** Cap on total inflated bytes (zip-bomb guard). 0/omitted = the Rust default (256 MiB). */
+	maxInflatedBytes?: number
+	/** Max records per batch. 0/omitted = 500. */
+	batchMaxRecords?: number
+	/** Max bytes per batch frame. 0/omitted = 1 MiB. */
+	batchMaxBytes?: number
+	/** Max queued record bytes inside Rust before HISTORY_BACKPRESSURE. 0/omitted = 16 MiB. */
+	queueMaxBytes?: number
+	/**
+	 * Compressed bytes per historyFeed call. Default 16 KiB: measured
+	 * on the bench fixture, a 256 KiB slice inflates to ~3.4 MB and
+	 * parses in one ~95 ms native segment, while 16 KiB slices keep
+	 * the longest segment in the ~20-30 ms class at equal or better
+	 * wall time (4 KiB slices lose to per-call overhead).
+	 */
+	feedSliceBytes?: number
+}
+
+export type HistoryRoutingStats = {
+	rustRuns: number
+	nullReturns: number
+	batches: number
+	records: number
+	maxBatchRecords: number
+	maxBatchBytes: number
+	maxRecordBytes: number
+}
+
+const historyStats: HistoryRoutingStats = {
+	rustRuns: 0,
+	nullReturns: 0,
+	batches: 0,
+	records: 0,
+	maxBatchRecords: 0,
+	maxBatchBytes: 0,
+	maxRecordBytes: 0
+}
+
+export const getHistoryRoutingStats = (): HistoryRoutingStats => ({ ...historyStats })
+
+export const resetHistoryRoutingStats = (): void => {
+	historyStats.rustRuns = 0
+	historyStats.nullReturns = 0
+	historyStats.batches = 0
+	historyStats.records = 0
+	historyStats.maxBatchRecords = 0
+	historyStats.maxBatchBytes = 0
+	historyStats.maxRecordBytes = 0
+}
+
+const historyNative = (): NativeCoreBindings | null => {
+	if (process.env.BAILEYS_HYBRID_HISTORY !== '1' || !isNativeAvailable()) {
+		return null
+	}
+
+	return loadNative()
+}
+
+type HistoryBatchRecord = {
+	k: number
+	len: number
+	meta?: {
+		lidMapping?: LIDMapping | null
+		lastRecv?: number | null
+		stubs?: { id: string | null; verifiedName: string }[]
+		msgs?: number
+		lid?: string
+		pn?: string
+		id?: string
+		pushname?: string
+	}
+}
+
+type HistoryBatchHeader = {
+	v: number
+	final: boolean
+	syncType?: number | null
+	progress?: number | null
+	records: HistoryBatchRecord[]
+}
+
+const yieldTurn = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
+
+/**
+ * Process a (decrypted) history-sync blob through Rust: streaming
+ * inflate + parse + extraction, bounded batches out. Returns the
+ * processHistoryMessage-shaped result, or null when the module is
+ * disabled (flag off / native missing) — the caller then runs the
+ * TS pipeline (inflate + HistorySync.decode + processHistoryMessage).
+ */
+export const processHistorySyncHybrid = async (
+	compressed: Uint8Array,
+	options: HistoryProcessOptions = {}
+): Promise<ProcessedHistoryHybrid | null> => {
+	const native = historyNative()
+	if (
+		!native?.historyBegin ||
+		!native?.historyFeed ||
+		!native?.historyFinish ||
+		!native?.historyStatus ||
+		!native?.historyNextBatchInto ||
+		!native?.historySessionDestroy ||
+		!native?.noisePendingSize
+	) {
+		historyStats.nullReturns++
+		return null
+	}
+
+	historyStats.rustRuns++
+	const data = asMediaBuffer(compressed)
+	const coreId = native.createCore()
+	try {
+		const session = native.historyBegin!(
+			coreId,
+			options.maxInflatedBytes ?? 0,
+			options.batchMaxRecords ?? 0,
+			options.batchMaxBytes ?? 0,
+			options.queueMaxBytes ?? 0
+		)
+
+		const chats: Chat[] = []
+		const contacts: Contact[] = []
+		const messages: WAMessage[] = []
+		const directMappings: LIDMapping[] = []
+		const chatMappings: LIDMapping[] = []
+		const pastParticipants: proto.PastParticipants[] = []
+		let currentChat: Chat | null = null
+		let currentChatMessages = 0
+		let finalHeader: HistoryBatchHeader | null = null
+
+		const processFrame = (frame: Buffer): void => {
+			const headerLen = frame.readUInt32BE(0)
+			const header = JSON.parse(frame.subarray(4, 4 + headerLen).toString('utf8')) as HistoryBatchHeader
+			historyStats.batches++
+			historyStats.maxBatchBytes = Math.max(historyStats.maxBatchBytes, frame.length)
+			historyStats.maxBatchRecords = Math.max(historyStats.maxBatchRecords, header.records.length)
+			if (header.final) {
+				finalHeader = header
+				return
+			}
+
+			let off = 4 + headerLen
+			for (const rec of header.records) {
+				const payload = frame.subarray(off, off + rec.len)
+				off += rec.len
+				historyStats.records++
+				historyStats.maxRecordBytes = Math.max(historyStats.maxRecordBytes, rec.len)
+				switch (rec.k) {
+					case 0: {
+						// Conversation (wire bytes with `messages` stripped in Rust)
+						const chat = proto.Conversation.decode(payload) as unknown as Chat
+						// Mirror processHistoryMessage: drop the decoded
+						// messages array, then re-add [{first message}] when
+						// the first message record for this chat arrives.
+						delete (chat as { messages?: unknown }).messages
+						if (rec.meta?.lastRecv !== null && rec.meta?.lastRecv !== undefined) {
+							chat.lastMessageRecvTimestamp = rec.meta.lastRecv
+						}
+
+						chats.push(chat)
+						contacts.push({
+							id: chat.id!,
+							name: chat.displayName || chat.name || chat.username || undefined,
+							username: chat.username || undefined,
+							lid: chat.lidJid || chat.accountLid || undefined,
+							phoneNumber: chat.pnJid || undefined
+						})
+						if (rec.meta?.lidMapping) {
+							chatMappings.push(rec.meta.lidMapping)
+						}
+
+						for (const stub of rec.meta?.stubs || []) {
+							contacts.push({ id: stub.id ?? undefined, verifiedName: stub.verifiedName } as Contact)
+						}
+
+						currentChat = chat
+						currentChatMessages = 0
+						break
+					}
+
+					case 1: {
+						const message = proto.WebMessageInfo.decode(payload) as unknown as WAMessage
+						messages.push(message)
+						if (currentChat && currentChatMessages === 0) {
+							currentChat.messages = [{ message } as never]
+						}
+
+						currentChatMessages++
+						break
+					}
+
+					case 2:
+						pastParticipants.push(proto.PastParticipants.decode(payload))
+						break
+					case 3:
+						directMappings.push({ lid: rec.meta!.lid!, pn: rec.meta!.pn! })
+						break
+					case 4:
+						contacts.push({ id: rec.meta!.id!, notify: rec.meta!.pushname! })
+						break
+					default:
+						throw new Error(`history batch: unknown record kind ${rec.k}`)
+				}
+			}
+		}
+
+		const pullBatch = (): boolean => {
+			let out = Buffer.allocUnsafe(64 * 1024)
+			let written = native.historyNextBatchInto!(coreId, session, out)
+			if (written === 0) {
+				const size = native.noisePendingSize!(coreId)
+				if (!size) {
+					return false
+				}
+
+				out = Buffer.allocUnsafe(size)
+				written = native.historyNextBatchInto!(coreId, session, out)
+				if (written === 0) {
+					throw new Error('history batch retry still reports a too-small buffer')
+				}
+			}
+
+			processFrame(out.subarray(0, written) as Buffer)
+			return true
+		}
+
+		// Yield between batch pulls as well as between feeds: a single
+		// feed can make many batches ready, and decoding them in one
+		// tight loop would re-create the event-loop block this module
+		// exists to remove (measured: a 229 ms segment before this).
+		const drain = async (): Promise<void> => {
+			while (pullBatch()) {
+				await yieldTurn()
+			}
+		}
+
+		try {
+			const slice = Math.max(options.feedSliceBytes ?? 16 * 1024, 1)
+			for (let off = 0; off < data.length; off += slice) {
+				native.historyFeed!(coreId, session, data.subarray(off, Math.min(off + slice, data.length)) as Buffer)
+				await drain()
+			}
+
+			native.historyFinish!(coreId, session)
+			// Pull until the final frame (syncType/progress) arrives.
+			for (let guard = 0; !finalHeader; guard++) {
+				if (guard > 100000) {
+					throw new Error('history drain: final frame never arrived')
+				}
+
+				if (!pullBatch()) {
+					const status = JSON.parse(native.historyStatus!(coreId, session)) as { drained: boolean }
+					if (status.drained) {
+						throw new Error('history drain: processor drained without a final frame')
+					}
+
+					await yieldTurn()
+				}
+			}
+		} finally {
+			try {
+				native.historySessionDestroy!(coreId, session)
+			} catch {
+				// session may already be gone if the core is being torn down
+			}
+		}
+
+		const fin = finalHeader as HistoryBatchHeader | null
+		return {
+			chats,
+			contacts,
+			messages,
+			lidPnMappings: [...directMappings, ...chatMappings],
+			pastParticipants,
+			syncType: fin?.syncType ?? 0,
+			progress: fin?.progress ?? null
+		}
+	} finally {
+		native.destroyCore(coreId)
 	}
 }
