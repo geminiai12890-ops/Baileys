@@ -1,10 +1,13 @@
+import Long from 'long'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { proto } from '../../WAProto/index.js'
 import type { KeyPair, NoiseCertificateRoot } from '../Types/index.js'
 import type { ILogger } from '../Utils/logger.js'
 import { makeNoiseHandler, verifyNoiseCertificateChain } from '../Utils/noise-handler.js'
 import { type BinaryNode, decodeBinaryNode, encodeBinaryNode } from '../WABinary/index.js'
+import { PROTO_ENUMS, PROTO_SCHEMA, type ProtoFieldTuple } from './proto-schema.js'
 
 /**
  * Task 1 bridge skeleton between TypeScript and the Rust `ConnectionCore`.
@@ -55,6 +58,10 @@ type NativeCoreBindings = {
 		rootPublic: Buffer | undefined,
 		rootSerial: number | undefined
 	) => boolean
+	protoEncodeInto?: (flat: Buffer, out: Buffer) => number
+	protoEncodeSize?: (flat: Buffer) => number
+	protoDecodeInto?: (typeName: string, wire: Buffer, out: Buffer) => number
+	protoDecodeSize?: (typeName: string, wire: Buffer) => number
 }
 
 let cachedNative: NativeCoreBindings | null | undefined
@@ -634,4 +641,862 @@ export const verifyNoiseCertificateChainHybrid = (
 
 	verifyNoiseCertificateChain(certChain, serverStaticKey, root)
 	return true
+}
+
+// ---------------------------------------------------------------------------
+// R-3: WAProto protobuf through Rust (wire-level codec, native/src/proto.rs).
+//
+// TS objects cross as WPF1 (documented in native/src/proto.rs and
+// native/README.md): one flat buffer per message, entries in protobufjs
+// declaration order, scalar values pre-converted to their wire patterns
+// (zigzag / sign extension applied here, where the schema knowledge is).
+// The Rust side does the framing, validation and — on decode — the full
+// wire parse, and it preserves unknown fields losslessly as class-6
+// entries (surfaced as `$$unknown` on the unflattened object); the TS
+// protobufjs path drops unknowns, so any object carrying them is always
+// routed to Rust regardless of the size threshold.
+// Gated by BAILEYS_HYBRID_PROTO=1 (default off), pure-TS fallback on any
+// native error. No existing call sites are rewired.
+// ---------------------------------------------------------------------------
+
+const PROTO_MAGIC = Buffer.from('WPF1')
+const MASK64 = (1n << 64n) - 1n
+const MAX_I64 = (1n << 63n) - 1n
+
+const VARINT_TYPES = new Set(['int32', 'int64', 'uint32', 'uint64', 'sint32', 'sint64', 'bool'])
+const FIXED32_TYPES = new Set(['fixed32', 'sfixed32', 'float'])
+const FIXED64_TYPES = new Set(['fixed64', 'sfixed64', 'double'])
+
+type ProtoObject = Record<string, unknown> & { $$unknown?: ProtoUnknownField[] }
+
+export type ProtoUnknownField = {
+	field: number
+	wireType: number
+	value: number | Long | Uint8Array
+}
+
+type Bits = { pattern: bigint; signed: bigint }
+
+const bitsOf = (value: unknown): Bits => {
+	if (typeof value === 'bigint') {
+		return { pattern: value & MASK64, signed: value }
+	}
+
+	if (typeof value === 'number') {
+		const b = BigInt(Math.trunc(value))
+		return { pattern: b & MASK64, signed: b }
+	}
+
+	if (typeof value === 'string') {
+		const b = BigInt(value)
+		return { pattern: b & MASK64, signed: b }
+	}
+
+	if (value && typeof value === 'object' && 'low' in value && 'high' in value) {
+		const v = value as { low: number; high: number }
+		const pattern = (BigInt(v.high >>> 0) << 32n) | BigInt(v.low >>> 0)
+		return { pattern, signed: pattern > MAX_I64 ? pattern - (1n << 64n) : pattern }
+	}
+
+	throw new TypeError('proto: unsupported 64-bit value shape')
+}
+
+/** The u64 whose varint encoding protobufjs would emit for this scalar. */
+const varintPattern = (type: string, value: unknown): bigint => {
+	if (type === 'bool') {
+		return value ? 1n : 0n
+	}
+
+	const { pattern, signed } = bitsOf(value)
+	switch (type) {
+		case 'uint32':
+			return pattern & 0xffffffffn
+		case 'int32':
+			// protobufjs writes int32 sign-extended to 64 bits
+			return BigInt(Number(BigInt.asIntN(32, pattern))) & MASK64
+		case 'uint64':
+		case 'int64':
+			return pattern
+		case 'sint32': {
+			const v = BigInt.asIntN(32, pattern)
+			return BigInt.asUintN(32, (v << 1n) ^ (v >> 31n))
+		}
+
+		case 'sint64':
+			return BigInt.asUintN(64, (signed << 1n) ^ (signed >> 63n))
+		default:
+			throw new TypeError(`proto: ${type} is not a varint type`)
+	}
+}
+
+const longFromPattern = (pattern: bigint, unsigned: boolean): Long => {
+	const low = Number(BigInt.asIntN(32, pattern))
+	const high = Number(BigInt.asIntN(32, pattern >> 32n))
+	return Long.fromBits(low, high, unsigned)
+}
+
+/** The JS value protobufjs decode would produce for a varint pattern. */
+const varintValue = (type: string, pattern: bigint): unknown => {
+	switch (type) {
+		case 'bool':
+			return pattern !== 0n
+		case 'uint32':
+			return Number(pattern & 0xffffffffn)
+		case 'int32':
+			return Number(BigInt.asIntN(32, pattern))
+		case 'uint64':
+			return longFromPattern(pattern, true)
+		case 'int64':
+			return longFromPattern(pattern, false)
+		case 'sint32': {
+			const u = Number(pattern & 0xffffffffn)
+			return (u >>> 1) ^ -(u & 1)
+		}
+
+		case 'sint64': {
+			const s = BigInt.asIntN(64, (pattern >> 1n) ^ -(pattern & 1n))
+			return longFromPattern(s & MASK64, false)
+		}
+
+		default:
+			throw new TypeError(`proto: ${type} is not a varint type`)
+	}
+}
+
+const fixed32Bytes = (type: string, value: unknown): Buffer => {
+	const buf = Buffer.alloc(4)
+	if (type === 'float') {
+		buf.writeFloatLE(Number(value))
+	} else if (type === 'sfixed32') {
+		buf.writeInt32LE(Number(BigInt.asIntN(32, bitsOf(value).pattern)))
+	} else {
+		buf.writeUInt32LE(Number(bitsOf(value).pattern & 0xffffffffn))
+	}
+
+	return buf
+}
+
+const fixed64Bytes = (type: string, value: unknown): Buffer => {
+	const buf = Buffer.alloc(8)
+	if (type === 'double') {
+		buf.writeDoubleLE(Number(value))
+	} else if (type === 'sfixed64') {
+		buf.writeBigInt64LE(bitsOf(value).signed)
+	} else {
+		buf.writeBigUInt64LE(bitsOf(value).pattern)
+	}
+
+	return buf
+}
+
+const fixed32Value = (type: string, buf: Buffer, pos: number): unknown => {
+	if (type === 'float') {
+		return buf.readFloatLE(pos)
+	}
+
+	return type === 'sfixed32' ? buf.readInt32LE(pos) : buf.readUInt32LE(pos)
+}
+
+const fixed64Value = (type: string, buf: Buffer, pos: number): unknown => {
+	if (type === 'double') {
+		return buf.readDoubleLE(pos)
+	}
+
+	const pattern = buf.readBigUInt64LE(pos)
+	return longFromPattern(pattern, type === 'fixed64')
+}
+
+const isEnumType = (type: string): boolean => type in PROTO_ENUMS
+
+const enumPattern = (type: string, value: unknown): bigint => {
+	if (typeof value === 'string') {
+		const id = PROTO_ENUMS[type]![value]
+		if (id === undefined) {
+			throw new TypeError(`proto: unknown enum value ${type}.${value}`)
+		}
+
+		return BigInt(id) & MASK64
+	}
+
+	return varintPattern('int32', value)
+}
+
+// --- WPF1 writer -------------------------------------------------------------
+
+type FlatWriter = {
+	buf: Buffer
+	pos: number
+	ensure: (n: number) => void
+	u8: (v: number) => void
+	u32: (v: number) => void
+	u64: (v: bigint) => void
+	raw: (b: Uint8Array) => void
+	str: (s: string) => void
+}
+
+const makeFlatWriter = (): FlatWriter => {
+	const w: FlatWriter = {
+		buf: Buffer.allocUnsafe(16 * 1024),
+		pos: 0,
+		ensure: n => {
+			if (w.pos + n > w.buf.length) {
+				const bigger = Buffer.allocUnsafe(Math.max(w.buf.length * 2, w.pos + n))
+				w.buf.copy(bigger, 0, 0, w.pos)
+				w.buf = bigger
+			}
+		},
+		u8: v => {
+			w.ensure(1)
+			w.buf[w.pos++] = v
+		},
+		u32: v => {
+			w.ensure(4)
+			w.buf.writeUInt32BE(v, w.pos)
+			w.pos += 4
+		},
+		u64: v => {
+			w.ensure(8)
+			w.buf.writeBigUInt64BE(v, w.pos)
+			w.pos += 8
+		},
+		raw: b => {
+			w.ensure(b.length)
+			w.buf.set(b, w.pos)
+			w.pos += b.length
+		},
+		str: s => {
+			const len = Buffer.byteLength(s, 'utf-8')
+			w.u32(len)
+			w.ensure(len)
+			w.pos += w.buf.write(s, w.pos, 'utf-8')
+		}
+	}
+	return w
+}
+
+const writeEntryHeader = (w: FlatWriter, fieldId: number, cls: number) => {
+	w.u32(fieldId)
+	w.u8(cls)
+}
+
+const writeScalarEntry = (w: FlatWriter, fieldId: number, type: string, value: unknown): void => {
+	if (VARINT_TYPES.has(type)) {
+		writeEntryHeader(w, fieldId, 0)
+		w.u64(varintPattern(type, value))
+	} else if (isEnumType(type)) {
+		writeEntryHeader(w, fieldId, 0)
+		w.u64(enumPattern(type, value))
+	} else if (FIXED32_TYPES.has(type)) {
+		writeEntryHeader(w, fieldId, 3)
+		w.raw(fixed32Bytes(type, value))
+	} else if (FIXED64_TYPES.has(type)) {
+		writeEntryHeader(w, fieldId, 4)
+		w.raw(fixed64Bytes(type, value))
+	} else if (type === 'string') {
+		const bytes = Buffer.from(String(value), 'utf-8')
+		writeEntryHeader(w, fieldId, 1)
+		w.u32(bytes.length)
+		w.raw(bytes)
+	} else if (type === 'bytes') {
+		const bytes = value as Uint8Array
+		writeEntryHeader(w, fieldId, 1)
+		w.u32(bytes.length)
+		w.raw(bytes)
+	} else {
+		throw new TypeError(`proto: ${type} is not a scalar type`)
+	}
+}
+
+const writePackedEntry = (w: FlatWriter, fieldId: number, type: string, values: unknown[]): void => {
+	writeEntryHeader(w, fieldId, 5)
+	if (VARINT_TYPES.has(type) || isEnumType(type)) {
+		w.u8(0)
+		w.u32(values.length)
+		for (const v of values) {
+			w.u64(isEnumType(type) ? enumPattern(type, v) : varintPattern(type, v))
+		}
+	} else if (FIXED32_TYPES.has(type)) {
+		w.u8(3)
+		w.u32(values.length)
+		for (const v of values) {
+			w.raw(fixed32Bytes(type, v))
+		}
+	} else if (FIXED64_TYPES.has(type)) {
+		w.u8(4)
+		w.u32(values.length)
+		for (const v of values) {
+			w.raw(fixed64Bytes(type, v))
+		}
+	} else {
+		throw new TypeError(`proto: ${type} cannot be packed`)
+	}
+}
+
+const writeMessageEntry = (w: FlatWriter, fieldId: number, type: string, value: unknown): void => {
+	const nested = makeFlatWriter()
+	writeEntries(nested, type, value as ProtoObject)
+	writeEntryHeader(w, fieldId, 2)
+	w.u32(nested.pos)
+	w.raw(nested.buf.subarray(0, nested.pos))
+}
+
+const writeUnknownEntry = (w: FlatWriter, u: ProtoUnknownField): void => {
+	writeEntryHeader(w, u.field, 6)
+	w.u8(u.wireType)
+	if (u.wireType === 0) {
+		w.u64(varintPattern('uint64', u.value))
+	} else if (u.wireType === 2) {
+		const bytes = u.value as Uint8Array
+		w.u32(bytes.length)
+		w.raw(bytes)
+	} else if (u.wireType === 5 || u.wireType === 1) {
+		w.raw(u.value as Uint8Array)
+	} else {
+		throw new TypeError(`proto: unsupported unknown wire type ${u.wireType}`)
+	}
+}
+
+const writeFieldEntry = (w: FlatWriter, fieldId: number, type: string, value: unknown): void => {
+	if (type in PROTO_SCHEMA) {
+		writeMessageEntry(w, fieldId, type, value)
+	} else {
+		writeScalarEntry(w, fieldId, type, value)
+	}
+}
+
+const writeEntries = (w: FlatWriter, typeName: string, obj: ProtoObject): void => {
+	const fields = PROTO_SCHEMA[typeName]
+	if (!fields) {
+		throw new TypeError(`proto: type ${typeName} is not in the hybrid schema`)
+	}
+
+	for (const field of fields) {
+		const [name, id, type, rule] = field as [string, number, string, string]
+		if (!Object.prototype.hasOwnProperty.call(obj, name)) {
+			continue
+		}
+
+		const value = obj[name]
+		if (value === null || value === undefined) {
+			continue
+		}
+
+		if (rule === 'map') {
+			const keyType = field[4] as string
+			const entryType = type
+			for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+				const key = keyType === 'string' ? k : keyType === 'bool' ? k === 'true' : Number(k)
+				writeMessageEntry(w, id, entryType, { key, value: v })
+			}
+
+			continue
+		}
+
+		if (rule === 'repeated') {
+			if (!Array.isArray(value)) {
+				throw new TypeError(`proto: field ${typeName}.${name} must be an array`)
+			}
+
+			if (value.length === 0) {
+				continue
+			}
+
+			const packed = field[4] === 1
+			if (packed) {
+				writePackedEntry(w, id, type, value)
+			} else {
+				for (const el of value) {
+					writeFieldEntry(w, id, type, el)
+				}
+			}
+
+			continue
+		}
+
+		writeFieldEntry(w, id, type, value)
+	}
+
+	if (Array.isArray(obj.$$unknown)) {
+		for (const u of obj.$$unknown) {
+			writeUnknownEntry(w, u)
+		}
+	}
+}
+
+/** Serialize a protobufjs-shaped object into the WPF1 flat format. */
+export const flattenProtoMessage = (typeName: string, obj: object): Buffer => {
+	const w = makeFlatWriter()
+	w.raw(PROTO_MAGIC)
+	w.str(typeName)
+	writeEntries(w, typeName, obj as ProtoObject)
+	return w.buf.subarray(0, w.pos)
+}
+
+// --- WPF1 reader / unflatten ---------------------------------------------------
+
+const fieldByIdCache = new Map<string, Map<number, ProtoFieldTuple>>()
+
+const fieldById = (typeName: string, id: number): ProtoFieldTuple | undefined => {
+	let map = fieldByIdCache.get(typeName)
+	if (!map) {
+		map = new Map((PROTO_SCHEMA[typeName] || []).map(f => [f[1], f]))
+		fieldByIdCache.set(typeName, map)
+	}
+
+	return map.get(id)
+}
+
+type FlatReader = {
+	buf: Buffer
+	pos: number
+	end: number
+	u8: () => number
+	u32: () => number
+	u64: () => bigint
+	take: (n: number) => Buffer
+}
+
+const makeFlatReader = (buf: Buffer, pos: number, end: number): FlatReader => {
+	const r: FlatReader = {
+		buf,
+		pos,
+		end,
+		u8: () => {
+			if (r.pos + 1 > r.end) throw new Error('proto: truncated flat buffer')
+			return r.buf[r.pos++]!
+		},
+		u32: () => {
+			if (r.pos + 4 > r.end) throw new Error('proto: truncated flat buffer')
+			const v = ((r.buf[r.pos]! << 24) | (r.buf[r.pos + 1]! << 16) | (r.buf[r.pos + 2]! << 8) | r.buf[r.pos + 3]!) >>> 0
+			r.pos += 4
+			return v
+		},
+		u64: () => {
+			const hi = r.u32()
+			const lo = r.u32()
+			return (BigInt(hi) << 32n) | BigInt(lo)
+		},
+		take: n => {
+			if (r.pos + n > r.end) throw new Error('proto: truncated flat buffer')
+			const s = r.buf.subarray(r.pos, r.pos + n)
+			r.pos += n
+			return s
+		}
+	}
+	return r
+}
+
+const readScalarValue = (r: FlatReader, cls: number, type: string): unknown => {
+	if (cls === 0) {
+		const pattern = r.u64()
+		return isEnumType(type) ? Number(BigInt.asIntN(32, pattern)) : varintValue(type, pattern)
+	}
+
+	if (cls === 1) {
+		const len = r.u32()
+		const bytes = r.take(len)
+		return type === 'string' ? bytes.toString('utf-8') : bytes
+	}
+
+	if (cls === 3) {
+		const pos = r.pos
+		r.take(4)
+		return fixed32Value(type, r.buf, pos)
+	}
+
+	if (cls === 4) {
+		const pos = r.pos
+		r.take(8)
+		return fixed64Value(type, r.buf, pos)
+	}
+
+	throw new Error(`proto: class ${cls} is not a scalar class`)
+}
+
+const readEntries = (r: FlatReader, typeName: string): ProtoObject => {
+	const obj: ProtoObject = {}
+	const assign = (field: ProtoFieldTuple, value: unknown) => {
+		const [name, , , rule] = field as [string, number, string, string]
+		if (rule === 'repeated') {
+			const arr = (obj[name] as unknown[] | undefined) || []
+			if (Array.isArray(value) && (value as { __packed?: boolean }).__packed) {
+				arr.push(...value)
+			} else {
+				arr.push(value)
+			}
+
+			obj[name] = arr
+		} else if (rule === 'map') {
+			const map = (obj[name] as Record<string, unknown> | undefined) || {}
+			const entry = value as { key: unknown; value: unknown }
+			map[String(entry.key && typeof entry.key === 'object' ? (entry.key as Long).toString() : entry.key)] = entry.value
+			obj[name] = map
+		} else {
+			obj[name] = value
+		}
+	}
+
+	// protobufjs's generated constructors initialize repeated fields to
+	// [] and map fields to {} as own properties; mirror that shape so the
+	// unflattened object is indistinguishable from a protobufjs decode.
+	for (const field of PROTO_SCHEMA[typeName] || []) {
+		const [name, , , rule] = field as [string, number, string, string]
+		if (!(name in obj)) {
+			if (rule === 'repeated') {
+				obj[name] = []
+			} else if (rule === 'map') {
+				obj[name] = {}
+			}
+		}
+	}
+
+	while (r.pos < r.end) {
+		const fieldId = r.u32()
+		const cls = r.u8()
+		if (cls === 6) {
+			const wireType = r.u8()
+			let value: ProtoUnknownField['value']
+			if (wireType === 0) {
+				const pattern = r.u64()
+				value = pattern <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(pattern) : longFromPattern(pattern, true)
+			} else if (wireType === 2) {
+				value = r.take(r.u32())
+			} else if (wireType === 5) {
+				value = r.take(4)
+			} else if (wireType === 1) {
+				value = r.take(8)
+			} else {
+				throw new Error(`proto: unsupported unknown wire type ${wireType}`)
+			}
+
+			const unknowns = obj.$$unknown || []
+			unknowns.push({ field: fieldId, wireType, value })
+			obj.$$unknown = unknowns
+			continue
+		}
+
+		const field = fieldById(typeName, fieldId)
+		if (!field) {
+			throw new Error(`proto: field ${fieldId} not in schema for ${typeName}`)
+		}
+
+		const [, , type, rule] = field as [string, number, string, string]
+		if (cls === 5) {
+			const elemClass = r.u8()
+			const count = r.u32()
+			const values: unknown[] = []
+			for (let i = 0; i < count; i++) {
+				values.push(readScalarValue(r, elemClass, type))
+			}
+
+			Object.defineProperty(values, '__packed', { value: true, enumerable: false })
+			assign(field, values)
+			continue
+		}
+
+		if (cls === 2) {
+			const len = r.u32()
+			const sub = makeFlatReader(r.buf, r.pos, r.pos + len)
+			const nested = readEntries(sub, rule === 'map' ? type : type)
+			r.pos += len
+			assign(field, nested)
+			continue
+		}
+
+		assign(field, readScalarValue(r, cls, type))
+	}
+
+	return obj
+}
+
+/** Rebuild a protobufjs-shaped object from a WPF1 flat buffer. */
+export const unflattenProtoMessage = (flat: Buffer): { typeName: string; object: ProtoObject } => {
+	if (flat.length < 4 || !flat.subarray(0, 4).equals(PROTO_MAGIC)) {
+		throw new Error('proto: missing WPF1 magic')
+	}
+
+	const r = makeFlatReader(flat, 4, flat.length)
+	const nameLen = r.u32()
+	const typeName = r.take(nameLen).toString('utf-8')
+	return { typeName, object: readEntries(r, typeName) }
+}
+
+// --- routing -------------------------------------------------------------------
+
+export type ProtoRoutingStats = {
+	rustEncode: number
+	tsEncode: number
+	rustDecode: number
+	tsDecode: number
+	nativeFallbacks: number
+}
+
+const protoStats: ProtoRoutingStats = { rustEncode: 0, tsEncode: 0, rustDecode: 0, tsDecode: 0, nativeFallbacks: 0 }
+
+export const getProtoRoutingStats = (): ProtoRoutingStats => ({ ...protoStats })
+
+export const resetProtoRoutingStats = (): void => {
+	protoStats.rustEncode = 0
+	protoStats.tsEncode = 0
+	protoStats.rustDecode = 0
+	protoStats.tsDecode = 0
+	protoStats.nativeFallbacks = 0
+}
+
+/**
+ * Routing thresholds — Phase 4 measurement ruling (bench/proto-bench.mjs,
+ * IMPLEMENTATION_LOG.md): there is NO crossover in the realistic message
+ * size range. protobufjs's generated encode/decode is JIT-optimized
+ * object-walking code, and the bridge must pay that same object walk in
+ * generic schema-driven loops (flatten/unflatten) PLUS the transit, so
+ * the Rust path measured 0.04–0.27x of TS on encode and 0.004–0.22x on
+ * decode from 13 B to 256 KB, improving with size but never crossing.
+ * The defaults therefore route everything to TS (MAX_SAFE_INTEGER);
+ * the Rust codec is parity-proven and becomes valuable inside the
+ * combined Rust-side ops of later phases (where no TS object walk
+ * happens at all), and the thresholds can be lowered via
+ * BAILEYS_HYBRID_PROTO_MIN_BYTES / BAILEYS_HYBRID_PROTO_DECODE_MIN_BYTES
+ * (0 forces the Rust path) when that changes. Objects carrying unknown
+ * fields always route to Rust regardless (TS would drop them).
+ */
+export const DEFAULT_PROTO_MIN_BYTES = Number.MAX_SAFE_INTEGER
+export const DEFAULT_PROTO_DECODE_MIN_BYTES = Number.MAX_SAFE_INTEGER
+
+const protoMinBytes = (envName: string, fallback: number): number => {
+	const raw = process.env[envName]
+	if (raw === undefined) {
+		return fallback
+	}
+
+	const parsed = Number.parseInt(raw, 10)
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback
+}
+
+/** Summation-only WPF1 size estimate (same ruling as the codec threshold: never flatten just to decide). */
+const estimatedProtoFlatLength = (typeName: string, obj: ProtoObject, depth = 0): number => {
+	if (depth > 16) {
+		return 0
+	}
+
+	let len = 8 + typeName.length
+	const fields = PROTO_SCHEMA[typeName] || []
+	for (const field of fields) {
+		const [name, , type, rule] = field as [string, number, string, string]
+		if (!Object.prototype.hasOwnProperty.call(obj, name)) {
+			continue
+		}
+
+		const value = obj[name]
+		if (value === null || value === undefined) {
+			continue
+		}
+
+		const one = (v: unknown): number => {
+			if (type in PROTO_SCHEMA) {
+				return 9 + estimatedProtoFlatLength(type, v as ProtoObject, depth + 1)
+			}
+
+			if (type === 'string') {
+				return 9 + String(v).length
+			}
+
+			if (type === 'bytes') {
+				return 9 + (v as Uint8Array).length
+			}
+
+			return 13
+		}
+
+		if (rule === 'map') {
+			for (const v of Object.values(value as Record<string, unknown>)) {
+				len += 9 + one(v)
+			}
+		} else if (rule === 'repeated' && Array.isArray(value)) {
+			for (const el of value) {
+				len += one(el)
+			}
+		} else {
+			len += one(value)
+		}
+	}
+
+	return len
+}
+
+/** Objects carrying unknown fields must never take the TS path: protobufjs would silently drop them. */
+const containsUnknowns = (value: unknown, depth = 0): boolean => {
+	if (!value || typeof value !== 'object' || depth > 16) {
+		return false
+	}
+
+	// Only plain objects and arrays can carry $$unknown. Walking a
+	// Uint8Array with Object.values would iterate every byte — the first
+	// version did exactly that and cost ~2 ms on a 64 KB thumbnail.
+	if (value instanceof Uint8Array || value instanceof Long) {
+		return false
+	}
+
+	if (Array.isArray((value as ProtoObject).$$unknown) && (value as ProtoObject).$$unknown!.length > 0) {
+		return true
+	}
+
+	if (Array.isArray(value)) {
+		return value.some(el => containsUnknowns(el, depth + 1))
+	}
+
+	return Object.values(value).some(el => containsUnknowns(el, depth + 1))
+}
+
+type ProtoCtor = {
+	encode: (obj: object) => { finish: () => Uint8Array }
+	decode: (wire: Uint8Array) => object
+}
+
+const protoTypeCtor = (typeName: string): ProtoCtor => {
+	const ctor = typeName.split('.').reduce<unknown>((acc, part) => (acc as Record<string, unknown>)?.[part], proto)
+	if (!ctor || typeof (ctor as ProtoCtor).encode !== 'function') {
+		throw new TypeError(`proto: WAProto has no type ${typeName}`)
+	}
+
+	return ctor as ProtoCtor
+}
+
+let protoEncodeOverrideForTesting: ((flat: Buffer) => Buffer) | null = null
+
+/** Test-only: replace the native proto encode entry point (e.g. with a throwing stub to prove the TS fallback). */
+export const __setProtoEncodeForTesting = (fn: ((flat: Buffer) => Buffer) | null): void => {
+	protoEncodeOverrideForTesting = fn
+}
+
+/**
+ * Encode a WAProto message through Rust when `BAILEYS_HYBRID_PROTO=1`
+ * and the message is at/above the measured size threshold (or carries
+ * unknown fields), else through protobufjs. Falls back to protobufjs
+ * on any native error.
+ */
+/**
+ * Call a native `*Into` export with a caller-provided output buffer
+ * (the R-3 transit ruling: returning a Vec through napi costs ~3 us/KB;
+ * writing into our buffer costs ~3 us total at 64 KB). First try uses
+ * a size estimate; on a 0 (too small) the exact size is queried and
+ * the call retried once.
+ */
+const callInto = (
+	intoFn: (input: Buffer, out: Buffer) => number,
+	sizeFn: (input: Buffer) => number,
+	input: Buffer,
+	estimate: number
+): Buffer => {
+	let out = Buffer.allocUnsafe(Math.max(estimate, 64))
+	let written = intoFn(input, out)
+	if (written === 0) {
+		out = Buffer.allocUnsafe(sizeFn(input))
+		written = intoFn(input, out)
+		if (written === 0) {
+			throw new Error('proto: native into-call still reports a too-small buffer after exact sizing')
+		}
+	}
+
+	return out.subarray(0, written)
+}
+
+const nativeEncodeProto = (flat: Buffer): Buffer => {
+	const native = loadNative()
+	if (!native?.protoEncodeInto || !native.protoEncodeSize) {
+		throw new Error('proto: native protoEncode unavailable')
+	}
+
+	if (protoEncodeOverrideForTesting) {
+		return protoEncodeOverrideForTesting(flat)
+	}
+
+	return callInto(
+		(input, out) => native.protoEncodeInto!(input, out),
+		input => native.protoEncodeSize!(input),
+		flat,
+		flat.length + 8192
+	)
+}
+
+export const encodeProtoHybrid = (typeName: string, obj: object): Buffer => {
+	if (process.env.BAILEYS_HYBRID_PROTO === '1' && isNativeAvailable()) {
+		const native = loadNative()
+		if (native?.protoEncodeInto) {
+			try {
+				const typed = obj as ProtoObject
+				if (
+					containsUnknowns(typed) ||
+					estimatedProtoFlatLength(typeName, typed) >=
+						protoMinBytes('BAILEYS_HYBRID_PROTO_MIN_BYTES', DEFAULT_PROTO_MIN_BYTES)
+				) {
+					const out = nativeEncodeProto(flattenProtoMessage(typeName, typed))
+					protoStats.rustEncode++
+					return out
+				}
+			} catch {
+				protoStats.nativeFallbacks++
+			}
+		}
+	}
+
+	protoStats.tsEncode++
+	return Buffer.from(protoTypeCtor(typeName).encode(obj).finish())
+}
+
+const nativeDecodeProto = (typeName: string, wire: Buffer): ProtoObject => {
+	const native = loadNative()
+	if (!native?.protoDecodeInto || !native.protoDecodeSize) {
+		throw new Error('proto: native protoDecode unavailable')
+	}
+
+	const flat = callInto(
+		(input, out) => native.protoDecodeInto!(typeName, input, out),
+		input => native.protoDecodeSize!(typeName, input),
+		wire,
+		wire.length * 6 + 8192
+	)
+	return unflattenProtoMessage(flat).object
+}
+
+/**
+ * Decode a WAProto message through Rust when `BAILEYS_HYBRID_PROTO=1`
+ * and the wire payload is at/above the measured threshold, else
+ * through protobufjs. Falls back to protobufjs on bridge failures
+ * (PANIC / unavailable), but NOT on `PROTO_DECODE` verdicts: a
+ * malformed-wire ruling from the native parser is a data verdict, and
+ * masking it with the lenient TS parse (protobufjs's generated readers
+ * silently clamp a truncated final field) would hide corruption the
+ * native path correctly rejected. This makes the Rust decode path
+ * deliberately stricter than TS for truncated wire input — a
+ * documented divergence in native/README.md.
+ */
+export const decodeProtoHybrid = (typeName: string, wire: Uint8Array): ProtoObject => {
+	if (process.env.BAILEYS_HYBRID_PROTO === '1' && isNativeAvailable()) {
+		const native = loadNative()
+		if (native?.protoDecodeInto) {
+			try {
+				if (wire.length >= protoMinBytes('BAILEYS_HYBRID_PROTO_DECODE_MIN_BYTES', DEFAULT_PROTO_DECODE_MIN_BYTES)) {
+					const obj = nativeDecodeProto(typeName, Buffer.isBuffer(wire) ? wire : Buffer.from(wire))
+					protoStats.rustDecode++
+					return obj
+				}
+			} catch (err) {
+				if (err instanceof Error && err.message.includes('PROTO_DECODE')) {
+					throw err
+				}
+
+				protoStats.nativeFallbacks++
+			}
+		}
+	}
+
+	protoStats.tsDecode++
+	return protoTypeCtor(typeName).decode(wire) as ProtoObject
+}
+
+/** Test-only: force the native decode path regardless of flag/threshold (parity harness). */
+export const __protoNativeDecodeForTesting = (typeName: string, wire: Buffer): ProtoObject => {
+	const obj = nativeDecodeProto(typeName, wire)
+	protoStats.rustDecode++
+	return obj
 }

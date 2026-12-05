@@ -8,6 +8,8 @@
 
 mod codec;
 mod noise;
+mod proto;
+mod protoschema;
 mod tokens;
 
 use napi::bindgen_prelude::{BigInt, Buffer, Error, Result, Uint8Array};
@@ -290,6 +292,64 @@ pub fn noise_feed_bytes(id: BigInt, chunk: Buffer) -> Result<Uint8Array> {
     })
 }
 
+/// R-3: encode one WAProto message from its WPF1 flat description
+/// (see native/src/proto.rs) into a caller-provided output buffer;
+/// returns the number of bytes written, or 0 when `out` is too small
+/// (the caller then asks `proto_encode_size` and retries once).
+///
+/// Why not return a Vec like the other modules: measured in this phase,
+/// napi 2's Vec->Uint8Array/Buffer return conversion costs ~3 us/KB
+/// (~185 us for 64 KB, 5.4k ops/s for a pure echo), while writing into
+/// a caller-provided Buffer costs ~3 us total for 64 KB (323k ops/s).
+/// The in-Rust Vec is copied into `out` with a plain memcpy.
+#[napi]
+pub fn proto_encode_into(flat: Buffer, out: Buffer) -> Result<u32> {
+    guard(move || {
+        let wire = proto::encode_message(&flat).map_err(Error::from_reason)?;
+        if wire.len() > out.len() {
+            return Ok(0);
+        }
+        let mut out = out;
+        out[..wire.len()].copy_from_slice(&wire);
+        Ok(wire.len() as u32)
+    })
+}
+
+#[napi]
+pub fn proto_encode_size(flat: Buffer) -> Result<u32> {
+    guard(move || {
+        proto::encode_message(&flat)
+            .map(|wire| wire.len() as u32)
+            .map_err(Error::from_reason)
+    })
+}
+
+/// R-3: decode one WAProto message into its WPF1 flat description in a
+/// caller-provided output buffer (same contract as proto_encode_into).
+/// Unknown fields are carried losslessly as class-6 entries
+/// (protobufjs drops them; the Rust path preserves).
+#[napi]
+pub fn proto_decode_into(type_name: String, wire: Buffer, out: Buffer) -> Result<u32> {
+    guard(move || {
+        let flat = proto::decode_message(&type_name, &wire).map_err(Error::from_reason)?;
+        if flat.len() > out.len() {
+            return Ok(0);
+        }
+        let mut out = out;
+        out[..flat.len()].copy_from_slice(&flat);
+        Ok(flat.len() as u32)
+    })
+}
+
+#[napi]
+pub fn proto_decode_size(type_name: String, wire: Buffer) -> Result<u32> {
+    guard(move || {
+        proto::decode_message(&type_name, &wire)
+            .map(|flat| flat.len() as u32)
+            .map_err(Error::from_reason)
+    })
+}
+
 /// Stateless certificate-chain verification (7.0.2 semantics, exact TS
 /// error strings). Returns `true` on success, throws on any failure.
 #[napi]
@@ -305,3 +365,4 @@ pub fn noise_verify_cert_chain(
             .map_err(Error::from_reason)
     })
 }
+

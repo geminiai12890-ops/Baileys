@@ -398,3 +398,159 @@ test outcomes below are fresh runs in this session).
 - R-2 is complete: handshake + framing in Rust, 7.0.2 certificate
   semantics reproduced exactly, interop-proven against the TS
   handler. Next per design: R-3 WAProto protobuf in Rust.
+
+## Phase 4 — R-3 WAProto protobuf in Rust
+
+Skills: executing-plans (phase completed incl. all in-phase follow-ups
+before reporting, per Jev's standing rule), test-driven-development
+(parity harness written first, watched failing on the missing bridge
+exports), systematic-debugging (the waproto spike; the napi return-path
+transit isolation; the containsUnknowns byte-walk; the bench DCE bug),
+verification-before-completion (all numbers and test outcomes below
+are fresh runs in this session).
+
+- **waproto assessment (spike, evidence-based): REJECTED for this
+  bridge.** `waproto =0.8.0` from crates.io compiles and encodes a
+  `Message{conversation}` byte-identically to protobufjs, but (1) its
+  own crate docs state the generator "disables unknown-field
+  preservation globally", and the spike confirmed it: a wire message
+  carrying unknown fields 999/500 decoded and re-encoded **without**
+  them — failing this phase's hard requirement; (2) it code-generates
+  the whole WhatsApp schema at build time from whatsapp-rust's own
+  descriptor (~90 s to compile a trivial consumer in debug), and that
+  schema is not Baileys' `WAProto.proto`, so field drift would need a
+  field-by-field audit anyway; (3) pre-1.0 churn, the risk the design
+  already flags for wacore. prost types from `WAProto.proto` were
+  rejected on the same ground (prost retains no unknown fields).
+  **Chosen:** a schema-guided wire-level codec (`native/src/proto.rs`)
+  — the schema only distinguishes nested messages from strings/bytes
+  and validates wire categories; payloads are carried losslessly, so
+  unknown fields round-trip byte-for-byte. Schema tables are
+  **generated** from `WAProto/WAProto.proto` by
+  `native/gen-proto.mjs` → `native/src/protoschema.rs` +
+  `src/Hybrid/proto-schema.ts` (326 types / 130 enums: closure of
+  Message, WebMessageInfo, HandshakeMessage, ClientPayload + the
+  Syncd app-state family). Packed-field determination (explicit
+  `[packed=true]`, else the proto3 default) was verified against
+  pbjs for every repeated numeric/enum field in the closure
+  (7 fields, 0 mismatches — WAProto's repeated fields are almost all
+  messages/strings/bytes).
+- **Premise correction, recorded:** the phase brief assumed
+  protobufjs keeps unknown fields. It does not — its generated decode
+  drops them exactly like waproto (verified empirically). The Rust
+  path is therefore strictly better on this axis: unknown fields
+  surface as `$$unknown` on the unflattened object, and any object
+  carrying them is always routed to Rust on encode, regardless of
+  thresholds, because the TS path would silently drop them.
+- **WPF1 flat format** (documented in `native/README.md`): one buffer
+  per message; TS pre-converts scalars to wire patterns (zigzag, sign
+  extension, fixed LE, enum names → ids via the generated tables);
+  Rust frames, validates and parses. TS unflatten mirrors
+  protobufjs's constructor shape (repeated → `[]`, maps → `{}` as own
+  properties), produces `Long` for 64-bit fields, and views (not
+  copies) bytes fields — matching protobufjs decode semantics.
+- **TDD + parity:** `native/proto-parity.test.mjs` — **620 checks**:
+  hand-built fixtures (text, extended text + contextInfo, image/video/
+  document/audio stubs, reaction, protocol message with
+  history-sync-notification, ephemeral/view-once wrappers,
+  messageContextInfo, location doubles, WebMessageInfo ×2,
+  HandshakeMessage, ClientPayload, SyncdRecord, poll, packed
+  scanLengths + DeviceListMetadata indexes), 100 seeded generated
+  messages, and unknown-field fixtures (trailing → byte-identical
+  round-trip; interleaved → preserved; nested → byte-identical).
+  Per fixture: Rust encode == protobufjs encode byte-for-byte;
+  cross-decodes structurally equal both ways; Rust decode→encode
+  round-trips the original bytes.
+- **Systematic debugging — the transit tax is the napi return path.**
+  First bench showed the bridge at 0.02–0.06x of TS everywhere.
+  Isolation (echo exports, since removed): input Buffers are free
+  (2.96M ops/s at 64 KB), in-process Rust is fast (cargo timing test:
+  encode 64 KB in 11.6 µs, decode in 56.5 µs), but **returning a Vec
+  through napi (Uint8Array or Buffer) costs ~3 µs/KB — a pure echo
+  ran at 5.4k ops/s at 64 KB (~185 µs)**, while writing into a
+  caller-provided Buffer ran at 323k ops/s. This tax was silently
+  part of the "transit cost" recorded in R-1/R-2 as well; those
+  phases are closed, and the **into-pattern is the rule from R-3
+  onward**: `protoEncodeInto`/`protoDecodeInto` write into a
+  TS-provided buffer (0 = too small → `*Size` query → one retry).
+  Two further in-phase bugs found by measurement and fixed:
+  `containsUnknowns` walked `Uint8Array` values via `Object.values`
+  (every byte a property — ~2 ms per 64 KB thumbnail; now only plain
+  objects/arrays are walked), and the bench itself initially let V8
+  dead-code-eliminate unused results (TS "decoded" 256 KB at
+  429 GB/s; results are now consumed into a sink).
+- **Benchmark** (`bench/proto-bench.mjs`, median of 3, bridge forced
+  onto the Rust path, routing stats asserted non-zero so nothing is
+  TS-in-disguise; final build):
+
+  | Workload | Wire B | Encode Rust vs TS | Decode Rust vs TS |
+  |---|---:|---:|---:|
+  | text-small | 13 | 113k vs 2,808k (0.04x) | 132k vs 3,219k (0.04x) |
+  | extended-medium | 138 | 20k vs 615k (0.03x) | 51k vs 839k (0.06x) |
+  | image-2k | 2,190 | 31k vs 529k (0.06x) | 58k vs 1,004k (0.06x) |
+  | image-64k | 65,693 | 6.1k vs 31k (0.20x) | 7.3k vs 921k (0.01x) |
+  | contacts-50 | 3,996 | 2.0k vs 37k (0.05x) | 13.6k vs 63k (0.22x) |
+  | thumb-256k (synthetic) | 262,233 | 2.3k vs 8.5k (0.27x) | 3.1k vs 1,404k (0.002x) |
+
+  **There is no crossover in the realistic range, and the log says so
+  plainly.** protobufjs's generated encode/decode is JIT-optimized
+  object-walking code (bytes fields are zero-copy slices on decode,
+  which is why its large-message decode numbers look absurd — they
+  are real); the bridge pays the same object walk in generic
+  schema-driven TS loops (flatten/unflatten) plus transit, while the
+  Rust wire work itself is a minor cost (in-process encode of the
+  64 KB workload: 86k ops/s, faster than TS encode). **Routing ruling
+  (mirrors the R-1 decode ruling): default thresholds are
+  `Number.MAX_SAFE_INTEGER` — with the flag on, traffic stays on
+  protobufjs; the thresholds are env-overridable (0 forces Rust) and
+  the parity-proven codec is positioned for the combined Rust-side
+  ops of R-4/R-6, where proto bytes are processed inside Rust with
+  no TS object walk at all.** Unknown-carrying objects are the one
+  exception: always Rust (correctness, above).
+- **§11 bindings:** no key material is logged (the codec logs
+  nothing); decode failures are structured `PROTO_DECODE: …` errors,
+  never crashes (nesting capped at 100, varint overflow rejected —
+  asserted in `native/proto-routing.test.mjs`, including a 200-deep
+  hand-wrapped message). **Deliberate divergence:** the Rust decoder
+  is strict about truncated wire where protobufjs's generated
+  readers silently clamp a truncated final field;
+  `decodeProtoHybrid` surfaces `PROTO_DECODE` verdicts instead of
+  masking them with the lenient TS fallback (bridge failures still
+  fall back). Routing/fallback behaviour is fully asserted in
+  `native/proto-routing.test.mjs` (flag off, default thresholds,
+  overrides both directions, unknown override, injected native error
+  → byte-identical TS fallback, malformed-input cases).
+- **Verification (fresh, final state):** proto parity **620/620
+  checks**; proto routing all passed; R-1 codec parity **243/243**;
+  R-2 noise interop **all passed**; Task 1 smoke **all passed**;
+  cargo release build **zero warnings**; `npm run build` exit 0;
+  eslint on `src/Hybrid/bridge.ts` + `src/Hybrid/proto-schema.ts`
+  (generated, eslint-disabled by header) **zero errors** — repo-wide
+  raw eslint totals are not comparable in this npm-installed tree
+  (the repo's Yarn-4 lint pipeline is the reference; tsc is green).
+  Full jest: one run 503/505 with exactly the 2 known environment-
+  flaky link-preview failures from the Phase 0 baseline, and a repeat
+  run **505/505, 36/36 suites** — no existing source files modified.
+- **Shortcomings named, not hidden:** (1) as measured above, the
+  standalone proto bridge does not beat protobufjs at any realistic
+  size — shipped anyway as parity-proven infrastructure with TS
+  routing by default, because R-4/R-6 combined ops are where the
+  design spends it; anyone enabling it standalone via thresholds
+  today would be choosing slower code with better unknown-field
+  retention. (2) The schema covers the generated closure only;
+  types outside it (e.g. ADV* device-identity types) throw a
+  structured `PROTO_ENCODE/DECODE: unknown type` and the hybrid
+  entries fall back to TS — enforced in code, not just noted.
+  (3) The napi Vec-return tax identified here still applies to the
+  closed R-1/R-2 exports; retrofitting them is a separate decision
+  for the parent, not smuggled into this phase. Nothing else is
+  outstanding: no socket call sites were rewired (by design), the
+  flag remains default-off.
+
+## Not done / next
+
+- No push performed (main agent pushes via GitHub API after review).
+- R-3 is complete: wire-level WAProto codec in Rust with byte parity,
+  unknown-field preservation protobufjs does not offer, and an
+  honest no-crossover measurement with TS routing by default. Next
+  per design: R-4 Signal protocol + LID.
