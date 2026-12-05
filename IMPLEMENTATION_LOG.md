@@ -1692,3 +1692,218 @@ every prior phase. Nothing else outstanding.
   and, for real traffic, a live account) and Phase 10 rollout
   (per-module flag enablement + the call-site wiring listed
   above).
+
+## Phase 10 — Multi-account load test + leak hunt (design Fase 9)
+
+Status: complete (harness built TDD-style — its own correctness
+assertions first, watched failing on harness-side bugs before any
+measurement was trusted; full fresh verification below). This is
+Phase 10 of the execution sequence, Fase 9 of the design's phase
+table.
+
+Skills applied: executing-plans, test-driven-development (harness
+assertions — per-message plaintext verification, history count
+equivalence across modes, destroy-returns-true checks — written
+into the harness before the matrix ran; two harness bugs and one
+methodology bug were caught by them / by a crash, fixed, and the
+matrix re-run), systematic-debugging (pre-key shape root causes;
+the burst-window sampling root cause; the allocator-retention vs
+leak discrimination), verification-before-completion (all numbers
+below are from the final full-matrix run recorded in
+`bench/load-results.json`, plus the full suite re-run after the
+final harness edit).
+
+**Reality boundary, stated before any number.** There are no live
+WhatsApp accounts in this environment, so the Fase 9 gate cannot be
+run as literally worded ("50 akun pada beban Task 0"). What was run
+is the strongest synthetic equivalent: `bench/load-harness.mjs`
+simulates N accounts in ONE process — hybrid mode = one
+ConnectionCore per account with all module flags on; TS mode = the
+same operations through the TS implementations (JS libsignal
+repository, TS WABinary codec, TS history pipeline) — driven by the
+Task 0 workload mix (stanza encode/decode, signal encrypt/decrypt
+conversations against a shared in-process peer, fan-out encodes,
+and one account's history-sync burst while the others receive).
+Every received message's plaintext is verified against its sequence
+number; history outputs are count-checked across modes (identical:
+4,000 chats / 80,000 messages). Rulings recorded in the harness
+header: the TS account's SignalKeyStore is an in-memory Map store,
+not `useMultiFileAuthState` (persistence backend is a deployment
+choice per §12; Phase 5 already quantified the file-store axis;
+in-memory biases the comparison IN FAVOUR of TS, so hybrid deltas
+are conservative on that axis); per-account RSS = process RSS delta
+vs the code-loaded baseline (native module force-loaded into the
+hybrid baseline — it is a fixed process cost, not per-account),
+divided by N, with the shared peer's per-account session state
+inside the figure symmetrically in both modes; chat-sized stanzas
+route to the TS codec inside the hybrid path too (the R-1
+threshold ruling — the system as designed). No library was added
+in this phase.
+
+### Accounts: RSS per account (median of 3 fresh children per cell)
+
+Settled RSS delta vs baseline, per account (KB):
+
+| accounts | TS idle | hybrid idle | TS under load | hybrid under load | reduction (load) |
+|---|---|---|---|---|---|
+| 1 | 8,827 | 9,083 | 16,517 (200/acct) | 13,865 | −16% |
+| 10 | 1,920 | 2,150 | 9,336 (200/acct) | 2,314 | −75% |
+| 50 | 420 | 495 | 4,345 (100/acct) | 663 | **−85%** |
+
+(Two independent full-matrix runs agree: at 50 accounts under load
+the reduction is −82…−85%; at 10, −74…−75%.) Aggregate throughput
+under load: TS 2,394–4,108 ops/s vs hybrid 13,147–20,958 ops/s
+(~5×). Honest decomposition: at idle the hybrid account is NOT
+cheaper — at 50 accounts it is +18% per account (495 vs 420 KB;
+fixed costs of the peer core and per-core store capacities
+dominate the idle figure in both modes, and the marginal idle cost
+of accounts 11–50 is in the same tens-of-KB class in both modes).
+The entire load-side win comes from what happens when traffic
+flows: the TS process's RSS climbs steeply with message volume
+(see the slope test) while the hybrid process stays near its idle
+footprint (at 50 accounts: idle 24.2 MB total → 32.4 MB after
+10,000 messages; TS: 20.5 MB → 212.2 MB).
+
+### Slope test: 10,000 receives on one account (issue #2090 axis)
+
+Heap sampled after forced GC every 1,000 messages (2 runs/mode,
+in agreement):
+
+- JS heapUsed growth over the full 10,000: **+0.12 MB (TS),
+  +0.11 MB (hybrid)** — tail slope (last 7 batches) 0.007 MB/1k
+  (TS), 0.004 MB/1k (hybrid). The heap is ≈ flat in BOTH modes on
+  this path.
+- RSS slope: TS **+5.0 MB/1k** (tail 5.6–5.7; total +36 MB over the
+  run, heapTotal 53 → 85 MB while heapUsed returns to baseline —
+  V8 page reservation under JS libsignal's per-message session
+  record churn) vs hybrid **+0.44 MB/1k** (tail 0.04–0.07; total
+  +3.5–3.8 MB, heapTotal flat at 36 MB).
+- Boundary, precisely: this test does NOT reproduce issue #2090.
+  The #2090 growth lived in socket-layer caches (message-retry and
+  LID TTL caches) above the codec/signal layers exercised here;
+  those layers remain TS in the hybrid design (bounded by the
+  upstream caps + the design's B-rules) and are not measured by
+  this harness. What the test establishes is narrower and still
+  material: the receive path this design moves to Rust is
+  heap-flat, and the process-level RSS cost of running that path
+  in JS is ~10× the hybrid's per 1,000 messages on this VM.
+
+### Lag: one account's history burst vs 9 receiving accounts
+
+Fixture = the R-6 bench fixture (4,000 conversations × 20
+messages, ~0.9 MB compressed). 5 ms timer-drift probe, full
+histogram recorded; the gate-relevant figure is the BURST-WINDOW
+p99 (the overall-window p99 dilutes the burst with clean time —
+on the TS runs it reads 4.7–8.8 ms while receivers are in fact
+fully stalled; recorded so nobody cites the wrong percentile).
+Methodology note: with a fully-blocking burst no tick fires inside
+the window, so the window includes the first tick after burst end —
+that tick's drift IS the stall measurement (TS windows have n=1
+for exactly this reason).
+
+| mode | burst wall (ms) | burst-window drift p50 | burst-window drift p99 | receiver msgs during burst (median/min) |
+|---|---|---|---|---|
+| TS | 211–280 | = the single collecting tick | 211–286 (median 233) | 0 / 0 |
+| hybrid | 381–440 | 0.53–0.73 | 28.0 / 44.6 / 45.0 (median 44.6) | 176 / 176 |
+
+A second full-matrix run gave a hybrid p99 median of 28.9 ms; the
+range across runs is 28–45 ms (VM variance is large; the TS
+figures vary likewise). Receivers in hybrid mode are never
+stalled — they process at full round-robin rate straight through
+the burst — but the worst ticks sit in the 28–45 ms class: the
+R-6 residual (batch-drain segments + GC over the output objects
+any equivalent implementation must materialise), now measured in
+the multi-account setting R-6 deferred to this phase.
+
+### Leak hunt (churn scenario, 2 runs + a 6-arm diagnostic)
+
+Cycles over every registry the bridge owns, samples after forced
+GC: 300 plain cores (create→ping→destroy), 40 full signal-core
+lifecycles, 8 history processings (each creates + destroys its own
+core and session; the into-pattern pending stash is exercised by
+every batch pull), 50 media sessions (finish- and destroy-paths),
+60 compression streams (finish- and destroy-paths) — per round,
+two rounds. Sensitivity arms: 48 × 1 MiB JS Buffers held (+47–48 MB
+RSS while held, returning to +0.4–0.5 MB after release — the
+measurement can see JS memory and V8 returns it); 200 heavy signal
+cores held live (session + 10 sends + 200 LID pairs each;
++9.3–10.6 MB RSS ≈ 46–53 KB/core), then destroyed.
+
+Findings:
+
+- **No leak in our code.** JS heap is exactly cyclic across arms
+  and runs (hold +0.42–0.47 MB → +0.21–0.26 MB after destroy, both
+  arms, both runs — the bridge wrappers release everything).
+  Registry growth is refuted functionally (destroy returns true,
+  double-destroy false, per the Task 1 contract) and by the growth
+  shape: churn round 2 adds less than round 1 (+1.5–2.0 vs
+  +3.9–4.1 MB), the second hold arm adds +2.5–3.0 MB over the first
+  (it reuses most freed pages), and a dedicated 6-arm diagnostic
+  (1,200 core lifecycles in one process) shows increments decaying
+  +15.2 / +3.5 / +4.0 / +1.0 / +1.5 / −0.6 MB to an asymptote
+  ≈ +25 MB — the allocator's reusable high-water cache, not lost
+  memory. RSS does not drop back after destroy (final vs baseline
+  +11.8–13.6 MB in the churn children): that is glibc-arena
+  retention of the peak concurrent working set, bounded by peak
+  load and reused by later work — the behaviour the design §10.5
+  anticipates with per-shard ops bounds. It is recorded here as a
+  characterised behaviour, not fixed, because there is nothing to
+  fix: the pages are the allocator's, and they are reused.
+- Pre-existing TS behaviour documented with evidence (not ours to
+  fix): the TS path's RSS slope above (heapTotal 53 → 85 MB over a
+  10k receive stream at flat heapUsed) — the same class of V8 page
+  retention, on the JS side, an order of magnitude larger per
+  message than the native side's.
+
+### Verdict vs the Fase 9 gate, item by item
+
+| Gate item | Verdict | Evidence |
+|---|---|---|
+| 50 akun pada beban Task 0: RSS per akun turun ≥ 30% vs baseline | **MET on synthetic evidence** (load condition) | −82…−85% settled RSS/account at 50 accounts under load, two matrix runs; −74…−75% at 10 accounts. Caveats: at 1 account only −16% (fixed overheads dominate); at idle, hybrid is +13…+18% per account at 50 — the gate's load condition is what is met, the idle condition is not |
+| Pertumbuhan heap ≈ 0 selama uji terima 10.000 pesan/akun | **MET on synthetic evidence** | +0.11 MB heapUsed over 10,000 receives (tail slope 0.004 MB/1k). Boundary: #2090's socket-layer caches are not in this path in either mode and are not exonerated or condemned by this test; TS is also heap-flat here — the modes diverge on RSS, not heapUsed |
+| Tidak ada akun tertahan oleh history sync akun lain > 20 ms p99 | **NOT MET** | Hybrid burst-window p99 28–45 ms across runs (vs TS 211–291 ms with receivers at exactly 0 messages). The structural stall is eliminated (receivers process 176 messages each during the burst; drift p50 0.7 ms) but the numeric gate is missed on this VM — the R-6 residual, unchanged in class |
+| R-6 carried item: −60–80% sync-peak prediction | **Clarified, not conflated** | The isolated sync-peak figure from R-6 stands (−23% on the sync-attributable delta at that fixture). The prediction's magnitude materialises at a different level: whole-process per-account RSS under mixed load at 50 accounts (−82…−85%), driven mainly by the TS side's per-message RSS slope, not by sync intermediates. Neither number may be cited for the other's quantity |
+
+**What the synthetic run does not establish:** real per-account
+RSS with live sockets (WS buffers, event queues, store write-back
+to a real DB/file store), real history payloads (production syncs
+are larger and differently shaped), network-shaped arrival
+patterns, and the #2090 socket-layer caches. All traffic here is
+in-process and fixture-shaped, by construction.
+
+### Verification (fresh, after the final harness edit)
+
+`npm run build` exit 0; compression parity 55/55; appstate parity
+91/91 + encode 77/77; history parity 26/26; codec parity 243/243 +
+codec routing; noise interop all passed; proto parity 620/620 +
+proto routing; signal interop 19/19 + signal state 4/4; media
+parity 10 groups; Task 1 smoke all passed; full jest 505/505
+tests, 36/36 suites. The load harness itself was re-run end-to-end
+after its final edit (churn-only pass) and the full matrix was run
+twice in this phase with consistent results; the second run's data
+is what is committed in `bench/load-results.json` and cited above.
+
+Shortcomings named, not hidden: (1) The lag gate is not met —
+see the verdict table; no R-6 re-engineering was attempted in this
+phase, the residual is characterised and bounded, and the
+rollout phase should not claim the <20 ms figure. (2) Hybrid idle
+per-account RSS is slightly worse than TS (+13…+18% at 50
+accounts); the design's win is under load, and idle-heavy
+deployments with very small accounts-per-process ratios will see
+correspondingly less of it (at 1 account the load win is only
+−16%). (3) Native-allocator RSS retention after core destroy
+(+11.8–13.6 MB high-water in the churn child) means account
+*churn* at scale holds the peak working set as RSS; bounded and
+reused, but it belongs in capacity planning. (4) All fixtures are
+synthetic; the boundary paragraph above is part of the result.
+Nothing else outstanding.
+
+## Not done / next
+
+- No push performed (main agent pushes via GitHub API after review).
+- Phase 10 / Fase 9 is complete: the load harness, the leak hunt
+  (no leak found; retention characterised), and the item-by-item
+  verdict — two gate items met on synthetic evidence, the lag p99
+  item not met. Remaining per design: Phase 10 rollout (Fase 10:
+  per-module flag enablement + the call-site wiring listed in
+  Phase 9, with rollback tested per module).
