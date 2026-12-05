@@ -13,6 +13,11 @@ napi = { version = "2", default-features = false, features = ["napi8"] }
 napi-derive = "2"
 # R-2 (Noise): established crates for the primitives — no hand-rolled crypto.
 aes-gcm = "0.10"
+# R-5 (media): the AES block cipher for AES-256-CBC. CBC chaining +
+# PKCS7 are mode glue in media.rs (the `cbc` crate's padded-vec API is
+# one-shot only and its block-mode API buys nothing over the glue —
+# evaluated in the Phase 6 log entry). Pinned exactly like wacore.
+aes = "=0.8.4"
 sha2 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"

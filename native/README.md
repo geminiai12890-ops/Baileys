@@ -60,6 +60,43 @@ to `native/index.node`, where `src/Hybrid/bridge.ts` loads it).
   `native/signal-state.test.mjs` (sender-key record round trips,
   LID bound, flag-off contract).
 
+- R-5 (`src/media.rs`): media crypto — HKDF-SHA256 key expansion
+  (112 bytes, per-type `WhatsApp <X> Keys` info strings),
+  AES-256-CBC + HMAC-SHA256 with the 10-byte trailing MAC, one-shot
+  and chunked (streaming) encrypt/decrypt. Gated in TS by
+  `BAILEYS_HYBRID_MEDIA=1` (`getMediaKeysHybrid` /
+  `encryptMediaHybrid` / `decryptMediaHybrid` /
+  `createMediaEncryptorHybrid` / `createMediaDecryptorHybrid`),
+  default off, pure-TS fallback; no call sites rewired. Proven by
+  `native/media-parity.test.mjs` (all 19 media types, block-edge
+  sizes, chunked round trips with random boundaries, the full MAC
+  failure taxonomy).
+
+## R-5 rulings worth knowing
+
+- **MAC verification is not optional.** There is no flag, parameter
+  or code path in the Rust media module that decrypts a full media
+  file without verifying the trailing 10-byte MAC (GHSA-j837-5w38-8ccf).
+  One-shot decrypt verifies before any plaintext is returned.
+- **Streamed plaintext is untrusted until `finish()` succeeds.** The
+  chunked decryptor, like the TS transform it mirrors, must release
+  plaintext before the MAC (which sits at the very end of the file)
+  can be checked. It holds back only the final ciphertext block +
+  MAC; everything `update()` returns before `finish()` returns
+  without error must be treated as attacker-controlled. Callers that
+  cannot tolerate that must use the one-shot path (equivalent to
+  `downloadMediaMessage(..., 'buffer')` in TS).
+- **Verdicts are thrown, not fallen back from.** `MEDIA_MAC_MISMATCH`,
+  `MEDIA_TRUNCATED`, `MEDIA_EMPTY` and `MEDIA_DECRYPT` surface as
+  structured errors from the bridge; the TS fallback is chosen before
+  an operation/session starts, never mid-stream. A decrypt session is
+  consumed by `finish()` whether it succeeds or fails.
+- **The build is CPU-native.** `build.sh` compiles with
+  `target-cpu=native` so the aes/sha2 crates use AES-NI/SHA-NI
+  instead of their software backends (design §10.5). Build the addon
+  on the machine class that will run it; do not copy `index.node`
+  across CPU generations.
+
 ## R-4 rulings worth knowing
 
 - **Legacy session conversion is an operational projection, not

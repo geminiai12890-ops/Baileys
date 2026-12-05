@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { proto } from '../../WAProto/index.js'
+import { MEDIA_HKDF_KEY_MAPPING, type MediaType } from '../Defaults/index.js'
 import type { KeyPair, NoiseCertificateRoot } from '../Types/index.js'
 import type { ILogger } from '../Utils/logger.js'
 import { makeNoiseHandler, verifyNoiseCertificateChain } from '../Utils/noise-handler.js'
@@ -67,6 +68,18 @@ type NativeCoreBindings = {
 	protoDecodeInto?: (typeName: string, wire: Buffer, out: Buffer) => number
 	protoDecodeSize?: (typeName: string, wire: Buffer) => number
 	signalCallInto?: (id: bigint, op: string, header: Buffer, data: Buffer, out: Buffer) => number
+	mediaKeys?: (mediaKey: Buffer, info: string, out: Buffer) => number
+	mediaEncryptFullInto?: (mediaKey: Buffer, info: string, data: Buffer, out: Buffer) => number
+	mediaEncryptFullSize?: (mediaKey: Buffer, info: string, data: Buffer) => number
+	mediaDecryptInto?: (mediaKey: Buffer, info: string, data: Buffer, out: Buffer) => number
+	mediaDecryptSize?: (mediaKey: Buffer, info: string, data: Buffer) => number
+	mediaEncryptBegin?: (id: bigint, mediaKey: Buffer, info: string) => bigint
+	mediaDecryptBegin?: (id: bigint, mediaKey: Buffer, info: string) => bigint
+	mediaEncryptUpdateInto?: (id: bigint, session: bigint, chunk: Buffer, out: Buffer) => number
+	mediaDecryptUpdateInto?: (id: bigint, session: bigint, chunk: Buffer, out: Buffer) => number
+	mediaEncryptFinishInto?: (id: bigint, session: bigint, out: Buffer) => number
+	mediaDecryptFinishInto?: (id: bigint, session: bigint, out: Buffer) => number
+	mediaSessionDestroy?: (id: bigint, session: bigint) => boolean
 }
 
 let cachedNative: NativeCoreBindings | null | undefined
@@ -1925,4 +1938,353 @@ export const createSignalHybridCore = (): HybridSignalCore | null => {
 	}
 
 	return core
+}
+
+// ---------------------------------------------------------------------------
+// R-5: media crypto — the byte work of src/Utils/messages-media.ts
+// (HKDF key expansion, AES-256-CBC, HMAC-SHA256 + the 10-byte MAC),
+// behind BAILEYS_HYBRID_MEDIA=1 (default off). Scheduling and HTTP I/O
+// stay in TS (TS-6); only the crypto moves. No existing call sites are
+// rewired: the entries below return null when the module is disabled
+// and callers keep the TS path.
+//
+// Semantics (parity-proven against the TS implementation):
+// - Keys: HKDF-SHA256(mediaKey, 112, info = `WhatsApp <X> Keys`);
+//   iv/cipherKey/macKey are the [0,16)/[16,48)/[48,80) slices.
+// - Encrypt is deterministic (the IV derives from the media key), so
+//   Rust and TS ciphertexts are byte-identical. The file layout is
+//   ciphertext || mac, mac = HMAC-SHA256(macKey, iv || ct)[0..10].
+// - §11 (GHSA-j837-5w38-8ccf): MAC verification on decrypt is a
+//   distinct, non-skippable step inside the Rust decrypt path — there
+//   is no flag to turn it off. One-shot decrypt verifies before any
+//   plaintext is returned. Chunked decrypt, like the TS transform,
+//   emits plaintext before the verdict: that data is UNTRUSTED until
+//   finish() returns without error (finish is where the MAC check
+//   happens, in the TS order: truncated -> mismatch -> empty ->
+//   padding). Verdicts are thrown as structured MEDIA_* errors and
+//   are NOT masked by a TS fallback (mirrors the R-3 PROTO_DECODE
+//   ruling); the fallback decision is made before an operation or
+//   session starts, never mid-stream (mirrors the R-4 ruling).
+// - No media key material appears in any error string.
+// ---------------------------------------------------------------------------
+
+export type MediaKeysHybrid = {
+	iv: Buffer
+	cipherKey: Buffer
+	macKey: Buffer
+}
+
+export type MediaEncryptResult = {
+	/** ciphertext || mac, ready to upload */
+	encFile: Buffer
+	mac: Buffer
+	fileSha256: Buffer
+	fileEncSha256: Buffer
+	fileLength: number
+}
+
+export type HybridMediaEncryptor = {
+	update: (chunk: Uint8Array) => Buffer
+	finish: () => {
+		finalChunk: Buffer
+		mac: Buffer
+		fileSha256: Buffer
+		fileEncSha256: Buffer
+		fileLength: number
+	}
+	destroy: () => boolean
+}
+
+export type HybridMediaDecryptor = {
+	/** Plaintext chunk — UNTRUSTED until finish() succeeds (see above). */
+	update: (chunk: Uint8Array) => Buffer
+	/** Final plaintext tail; throws the MEDIA_* verdict on failure. */
+	finish: () => Buffer
+	destroy: () => boolean
+}
+
+export type MediaRoutingStats = {
+	rustKeys: number
+	rustEncrypts: number
+	rustDecrypts: number
+	nullReturns: number
+}
+
+const mediaStats: MediaRoutingStats = { rustKeys: 0, rustEncrypts: 0, rustDecrypts: 0, nullReturns: 0 }
+
+export const getMediaRoutingStats = (): MediaRoutingStats => ({ ...mediaStats })
+
+export const resetMediaRoutingStats = (): void => {
+	mediaStats.rustKeys = 0
+	mediaStats.rustEncrypts = 0
+	mediaStats.rustDecrypts = 0
+	mediaStats.nullReturns = 0
+}
+
+/** Same info string as messages-media's hkdfInfoKey, from the same map. */
+const mediaInfoKey = (type: MediaType): string => `WhatsApp ${MEDIA_HKDF_KEY_MAPPING[type]} Keys`
+
+const mediaNative = (): NativeCoreBindings | null => {
+	if (process.env.BAILEYS_HYBRID_MEDIA !== '1' || !isNativeAvailable()) {
+		return null
+	}
+
+	return loadNative()
+}
+
+const asMediaBuffer = (data: Uint8Array): Buffer => (Buffer.isBuffer(data) ? data : Buffer.from(data))
+
+/**
+ * Derive the media keys through Rust, or return null when the module
+ * is disabled (flag off / native missing / exports missing) — the
+ * caller then uses TS getMediaKeys. Native failures (e.g. an empty
+ * media key) are thrown, not fallen back from.
+ */
+export const getMediaKeysHybrid = (mediaKey: Uint8Array, mediaType: MediaType): MediaKeysHybrid | null => {
+	const native = mediaNative()
+	if (!native?.mediaKeys) {
+		mediaStats.nullReturns++
+		return null
+	}
+
+	const out = Buffer.alloc(112)
+	const written = native.mediaKeys(asMediaBuffer(mediaKey), mediaInfoKey(mediaType), out)
+	if (written !== 112) {
+		throw new Error(`mediaKeys: native wrote ${written}, expected the 112-byte expansion`)
+	}
+
+	mediaStats.rustKeys++
+	return {
+		iv: Buffer.from(out.subarray(0, 16)),
+		cipherKey: Buffer.from(out.subarray(16, 48)),
+		macKey: Buffer.from(out.subarray(48, 80))
+	}
+}
+
+/** One-shot media encryption through Rust (see the section header). */
+export const encryptMediaHybrid = (
+	mediaKey: Uint8Array,
+	mediaType: MediaType,
+	plaintext: Uint8Array
+): MediaEncryptResult | null => {
+	const native = mediaNative()
+	if (!native?.mediaEncryptFullInto || !native.mediaEncryptFullSize) {
+		mediaStats.nullReturns++
+		return null
+	}
+
+	const key = asMediaBuffer(mediaKey)
+	const info = mediaInfoKey(mediaType)
+	const data = asMediaBuffer(plaintext)
+	const envelope = callInto(
+		(input, out) => native.mediaEncryptFullInto!(key, info, input, out),
+		input => native.mediaEncryptFullSize!(key, info, input),
+		data,
+		data.length + 128
+	)
+	const encLen = envelope.readUInt32BE(0)
+	const encFile = Buffer.from(envelope.subarray(4, 4 + encLen))
+	mediaStats.rustEncrypts++
+	return {
+		encFile,
+		mac: Buffer.from(encFile.subarray(encFile.length - 10)),
+		fileSha256: Buffer.from(envelope.subarray(4 + encLen, 4 + encLen + 32)),
+		fileEncSha256: Buffer.from(envelope.subarray(4 + encLen + 32, 4 + encLen + 64)),
+		fileLength: data.length
+	}
+}
+
+/**
+ * One-shot media decryption of a full file (ciphertext || mac)
+ * through Rust. The MAC is verified inside Rust before any plaintext
+ * leaves; verdict failures throw structured MEDIA_* errors.
+ */
+export const decryptMediaHybrid = (mediaKey: Uint8Array, mediaType: MediaType, encFile: Uint8Array): Buffer | null => {
+	const native = mediaNative()
+	if (!native?.mediaDecryptInto || !native.mediaDecryptSize) {
+		mediaStats.nullReturns++
+		return null
+	}
+
+	const key = asMediaBuffer(mediaKey)
+	const info = mediaInfoKey(mediaType)
+	const data = asMediaBuffer(encFile)
+	// Plaintext never exceeds the input length, so a data-sized buffer
+	// always fits; a 0 return therefore means a genuinely empty
+	// plaintext (the into-pattern's too-small signal collides with it).
+	// The size query — a pure re-run — disambiguates.
+	const out = Buffer.allocUnsafe(Math.max(data.length, 16))
+	let written = native.mediaDecryptInto!(key, info, data, out)
+	if (written === 0 && native.mediaDecryptSize!(key, info, data) > 0) {
+		throw new Error('mediaDecrypt: native reported a too-small buffer for a data-sized output')
+	}
+
+	mediaStats.rustDecrypts++
+	return Buffer.from(out.subarray(0, written))
+}
+
+type MediaSessionHandle = {
+	coreId: bigint
+	sessionId: bigint
+	native: NativeCoreBindings
+	callIntoSession: (fn: (out: Buffer) => number, estimate: number) => Buffer
+	destroy: () => boolean
+}
+
+const createMediaSession = (
+	mediaKey: Uint8Array,
+	mediaType: MediaType,
+	decrypt: boolean
+): MediaSessionHandle | null => {
+	const native = mediaNative()
+	if (
+		!native?.mediaEncryptBegin ||
+		!native?.mediaDecryptBegin ||
+		!native?.mediaSessionDestroy ||
+		!native?.noisePendingSize
+	) {
+		mediaStats.nullReturns++
+		return null
+	}
+
+	const coreId = native.createCore()
+	try {
+		const begin = decrypt ? native.mediaDecryptBegin! : native.mediaEncryptBegin!
+		const sessionId = begin(coreId, asMediaBuffer(mediaKey), mediaInfoKey(mediaType))
+		// Stateful ops cannot be re-run for sizing: a too-small buffer
+		// stashes the result in the core and the retry of the same call
+		// serves it verbatim (the R-2/R-4 pending discipline, reported
+		// by the shared noisePendingSize export).
+		const callIntoSession = (fn: (out: Buffer) => number, estimate: number): Buffer => {
+			let out = Buffer.allocUnsafe(Math.max(estimate, 64))
+			let written = fn(out)
+			if (written === 0) {
+				const size = native.noisePendingSize!(coreId)
+				if (size) {
+					out = Buffer.allocUnsafe(size)
+					written = fn(out)
+					if (written === 0) {
+						throw new Error('media session op retry still reports a too-small buffer')
+					}
+				}
+				// No stash: a streaming update legitimately produced no
+				// output yet (a partial block is being held in Rust).
+			}
+
+			return Buffer.from(out.subarray(0, written))
+		}
+		let destroyed = false
+		return {
+			coreId,
+			sessionId,
+			native,
+			callIntoSession,
+			destroy: () => {
+				if (destroyed) {
+					return false
+				}
+
+				destroyed = true
+				try {
+					native.mediaSessionDestroy!(coreId, sessionId)
+				} catch {
+					// the session may already be consumed by finish()
+				}
+
+				return native.destroyCore(coreId)
+			}
+		}
+	} catch (e) {
+		native.destroyCore(coreId)
+		throw e
+	}
+}
+
+/** Create a chunked media encryptor, or null when the module is off. */
+export const createMediaEncryptorHybrid = (
+	mediaKey: Uint8Array,
+	mediaType: MediaType
+): HybridMediaEncryptor | null => {
+	const handle = createMediaSession(mediaKey, mediaType, false)
+	if (!handle) {
+		return null
+	}
+
+	const { native, coreId, sessionId } = handle
+	let finished = false
+	return {
+		update: chunk => {
+			if (finished) {
+				throw new Error('media encryptor already finished')
+			}
+
+			const data = asMediaBuffer(chunk)
+			mediaStats.rustEncrypts++
+			return handle.callIntoSession(out => native.mediaEncryptUpdateInto!(coreId, sessionId, data, out), data.length + 32)
+		},
+		finish: () => {
+			if (finished) {
+				throw new Error('media encryptor already finished')
+			}
+
+			finished = true
+			try {
+				const layout = handle.callIntoSession(out => native.mediaEncryptFinishInto!(coreId, sessionId, out), 256)
+				const finalLen = layout.readUInt32BE(0)
+				const macOff = 4 + finalLen
+				const shaOff = macOff + 10
+				const encShaOff = shaOff + 32
+				return {
+					finalChunk: Buffer.from(layout.subarray(4, macOff)),
+					mac: Buffer.from(layout.subarray(macOff, shaOff)),
+					fileSha256: Buffer.from(layout.subarray(shaOff, encShaOff)),
+					fileEncSha256: Buffer.from(layout.subarray(encShaOff, encShaOff + 32)),
+					fileLength: Number(layout.readBigUInt64BE(encShaOff + 32))
+				}
+			} finally {
+				handle.destroy()
+			}
+		},
+		destroy: () => handle.destroy()
+	}
+}
+
+/** Create a chunked media decryptor, or null when the module is off. */
+export const createMediaDecryptorHybrid = (
+	mediaKey: Uint8Array,
+	mediaType: MediaType
+): HybridMediaDecryptor | null => {
+	const handle = createMediaSession(mediaKey, mediaType, true)
+	if (!handle) {
+		return null
+	}
+
+	const { native, coreId, sessionId } = handle
+	let finished = false
+	return {
+		update: chunk => {
+			if (finished) {
+				throw new Error('media decryptor already finished')
+			}
+
+			const data = asMediaBuffer(chunk)
+			mediaStats.rustDecrypts++
+			return handle.callIntoSession(out => native.mediaDecryptUpdateInto!(coreId, sessionId, data, out), data.length + 32)
+		},
+		finish: () => {
+			if (finished) {
+				throw new Error('media decryptor already finished')
+			}
+
+			finished = true
+			try {
+				const layout = handle.callIntoSession(out => native.mediaDecryptFinishInto!(coreId, sessionId, out), 64)
+				const tailLen = layout.readUInt8(0)
+				return Buffer.from(layout.subarray(1, 1 + tailLen))
+			} finally {
+				handle.destroy()
+			}
+		},
+		destroy: () => handle.destroy()
+	}
 }

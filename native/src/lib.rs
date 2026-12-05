@@ -7,6 +7,7 @@
 //! - Errors are codes, not panics: `CORE_NOT_FOUND`, `PANIC`.
 
 mod codec;
+mod media;
 mod noise;
 mod proto;
 mod protoschema;
@@ -24,6 +25,8 @@ struct ConnectionCore {
     id: u64,
     noise: Option<noise::NoiseState>,
     signal: Option<signal::SignalState>,
+    /// R-5 media streaming sessions, keyed by a session id handed to TS.
+    media_sessions: std::collections::HashMap<u64, media::MediaSession>,
     /// Output of a stateful noise op whose caller buffer was too small
     /// (see `noise_into`). Stateful ops cannot be re-run for sizing —
     /// their counters advance — so the result is stashed here and the
@@ -82,6 +85,7 @@ pub fn create_core() -> Result<u64> {
                 id,
                 noise: None,
                 signal: None,
+                media_sessions: std::collections::HashMap::new(),
                 pending: None,
             },
         );
@@ -294,6 +298,10 @@ const PENDING_ENCRYPT: u8 = 2;
 const PENDING_DECRYPT: u8 = 3;
 const PENDING_ENCODE_FRAME: u8 = 4;
 const PENDING_FEED_BYTES: u8 = 5;
+const PENDING_MEDIA_ENC_UPDATE: u8 = 7;
+const PENDING_MEDIA_DEC_UPDATE: u8 = 8;
+const PENDING_MEDIA_ENC_FINISH: u8 = 9;
+const PENDING_MEDIA_DEC_FINISH: u8 = 10;
 
 fn pending_kind_name(kind: u8) -> &'static str {
     match kind {
@@ -303,6 +311,10 @@ fn pending_kind_name(kind: u8) -> &'static str {
         PENDING_ENCODE_FRAME => "encodeFrame",
         PENDING_FEED_BYTES => "feedBytes",
         PENDING_SIGNAL => "signalCall",
+        PENDING_MEDIA_ENC_UPDATE => "mediaEncryptUpdate",
+        PENDING_MEDIA_DEC_UPDATE => "mediaDecryptUpdate",
+        PENDING_MEDIA_ENC_FINISH => "mediaEncryptFinish",
+        PENDING_MEDIA_DEC_FINISH => "mediaDecryptFinish",
         _ => "unknown",
     }
 }
@@ -590,3 +602,355 @@ pub fn noise_verify_cert_chain(
     })
 }
 
+
+// ---------------------------------------------------------------------------
+// R-5: media crypto. Stateless ops (key derivation, one-shot
+// encrypt/decrypt) follow the R-3 into-pattern with *Size queries —
+// they are pure functions of their inputs, so re-running for sizing is
+// safe. Streaming sessions are stateful and live in the core keyed by
+// a session id; their byte-producing ops use the stash discipline of
+// the noise ops (run once, stash on a too-small buffer, retry serves
+// the stash verbatim, a different op against a pending stash is a
+// structured MEDIA_PENDING_MISMATCH error). Decrypt finish verdicts
+// (MEDIA_MAC_MISMATCH / MEDIA_TRUNCATED / MEDIA_EMPTY / MEDIA_DECRYPT)
+// are thrown as errors, never written into an output buffer.
+// ---------------------------------------------------------------------------
+
+/// Write `data` into `out`, or stash it in the core under `kind` and
+/// return 0 when `out` is too small (the shared stash discipline).
+fn stash_or_write(core: &mut ConnectionCore, kind: u8, out: &mut [u8], data: Vec<u8>) -> u32 {
+    if out.len() < data.len() {
+        core.pending = Some(PendingOutput { kind, data });
+        return 0;
+    }
+    out[..data.len()].copy_from_slice(&data);
+    data.len() as u32
+}
+
+/// If the core holds a pending stash, serve it for `kind`: a kind
+/// mismatch is a structured error, a still-too-small buffer returns
+/// Some(0), a served stash returns Some(written). None = no stash.
+fn serve_pending(core: &mut ConnectionCore, kind: u8, out: &mut [u8]) -> Result<Option<u32>> {
+    let Some(pending) = &core.pending else {
+        return Ok(None);
+    };
+    if pending.kind != kind {
+        return Err(Error::from_reason(format!(
+            "MEDIA_PENDING_MISMATCH: core {} holds {} bytes of unconsumed {} output; \
+             drain it (noisePendingSize + retry of that op) before calling {}",
+            core.id,
+            pending.data.len(),
+            pending_kind_name(pending.kind),
+            pending_kind_name(kind)
+        )));
+    }
+    if out.len() < pending.data.len() {
+        return Ok(Some(0));
+    }
+    let pending = core.pending.take().expect("pending checked above");
+    out[..pending.data.len()].copy_from_slice(&pending.data);
+    Ok(Some(pending.data.len() as u32))
+}
+
+fn media_into(
+    id: u64,
+    session: u64,
+    kind: u8,
+    out: &mut [u8],
+    produce: impl FnOnce(&mut media::MediaSession) -> std::result::Result<Vec<u8>, String>,
+) -> Result<u32> {
+    let mut cores = lock_registry();
+    let core = match cores.get_mut(&id) {
+        Some(core) => core,
+        None => {
+            return Err(Error::from_reason(format!(
+                "CORE_NOT_FOUND: no live core with id {id}"
+            )))
+        }
+    };
+    if let Some(written) = serve_pending(core, kind, out)? {
+        return Ok(written);
+    }
+    let state = match core.media_sessions.get_mut(&session) {
+        Some(state) => state,
+        None => {
+            return Err(Error::from_reason(format!(
+                "MEDIA_SESSION_NOT_FOUND: core {id} has no media session {session}"
+            )))
+        }
+    };
+    let data = produce(state).map_err(Error::from_reason)?;
+    Ok(stash_or_write(core, kind, out, data))
+}
+
+/// R-5: derive the expanded media key material (112 bytes: iv ||
+/// cipherKey || macKey || unused tail, exactly `getMediaKeys`' HKDF
+/// expansion) into a caller-provided buffer. Returns 112, or 0 when
+/// `out` is smaller than 112.
+#[napi]
+pub fn media_keys(media_key: Buffer, info: String, out: Buffer) -> Result<u32> {
+    guard(move || {
+        let keys = media::derive_keys(&media_key, &info).map_err(Error::from_reason)?;
+        if out.len() < keys.expanded.len() {
+            return Ok(0);
+        }
+        let mut out = out;
+        out[..keys.expanded.len()].copy_from_slice(&keys.expanded);
+        Ok(keys.expanded.len() as u32)
+    })
+}
+
+/// R-5 one-shot encrypt: writes an envelope —
+/// `u32be encLen + (ciphertext || mac) + fileSha256(32) +
+/// fileEncSha256(32)` — into `out`; 0 when too small (query
+/// `media_encrypt_full_size`, retry once). Deterministic in
+/// (mediaKey, info, plaintext), so the size query may re-run it.
+#[napi]
+pub fn media_encrypt_full_into(
+    media_key: Buffer,
+    info: String,
+    data: Buffer,
+    out: Buffer,
+) -> Result<u32> {
+    guard(move || {
+        let keys = media::derive_keys(&media_key, &info).map_err(Error::from_reason)?;
+        let (enc, file_sha256, file_enc_sha256) =
+            media::encrypt_oneshot(&keys, &data).map_err(Error::from_reason)?;
+        let total = 4 + enc.len() + 64;
+        if out.len() < total {
+            return Ok(0);
+        }
+        let mut out = out;
+        out[..4].copy_from_slice(&(enc.len() as u32).to_be_bytes());
+        out[4..4 + enc.len()].copy_from_slice(&enc);
+        out[4 + enc.len()..4 + enc.len() + 32].copy_from_slice(&file_sha256);
+        out[4 + enc.len() + 32..total].copy_from_slice(&file_enc_sha256);
+        Ok(total as u32)
+    })
+}
+
+#[napi]
+pub fn media_encrypt_full_size(media_key: Buffer, info: String, data: Buffer) -> Result<u32> {
+    guard(move || {
+        let keys = media::derive_keys(&media_key, &info).map_err(Error::from_reason)?;
+        let (enc, _, _) = media::encrypt_oneshot(&keys, &data).map_err(Error::from_reason)?;
+        Ok((4 + enc.len() + 64) as u32)
+    })
+}
+
+/// R-5 one-shot decrypt of a full media file (`ciphertext || mac`).
+/// The MAC is verified inside Rust before any plaintext is written;
+/// failures are structured errors (MEDIA_MAC_MISMATCH /
+/// MEDIA_TRUNCATED / MEDIA_EMPTY / MEDIA_DECRYPT), never partial
+/// output. Returns the plaintext length, or 0 when `out` is too
+/// small (plaintext never exceeds the input length).
+#[napi]
+pub fn media_decrypt_into(media_key: Buffer, info: String, data: Buffer, out: Buffer) -> Result<u32> {
+    guard(move || {
+        let keys = media::derive_keys(&media_key, &info).map_err(Error::from_reason)?;
+        let plain = media::decrypt_oneshot(&keys, &data).map_err(Error::from_reason)?;
+        if out.len() < plain.len() {
+            return Ok(0);
+        }
+        let mut out = out;
+        out[..plain.len()].copy_from_slice(&plain);
+        Ok(plain.len() as u32)
+    })
+}
+
+#[napi]
+pub fn media_decrypt_size(media_key: Buffer, info: String, data: Buffer) -> Result<u32> {
+    guard(move || {
+        let keys = media::derive_keys(&media_key, &info).map_err(Error::from_reason)?;
+        media::decrypt_oneshot(&keys, &data)
+            .map(|plain| plain.len() as u32)
+            .map_err(Error::from_reason)
+    })
+}
+
+fn media_begin(
+    id: u64,
+    media_key: &[u8],
+    info: &str,
+    decrypt: bool,
+) -> Result<u64> {
+    let keys = media::derive_keys(media_key, info).map_err(Error::from_reason)?;
+    let session_id = next_id();
+    let session = if decrypt {
+        media::MediaSession::Dec(media::MediaDecryptStream::new(&keys))
+    } else {
+        media::MediaSession::Enc(media::MediaEncryptStream::new(&keys))
+    };
+    let mut cores = lock_registry();
+    match cores.get_mut(&id) {
+        Some(core) => {
+            core.media_sessions.insert(session_id, session);
+            Ok(session_id)
+        }
+        None => Err(Error::from_reason(format!(
+            "CORE_NOT_FOUND: no live core with id {id}"
+        ))),
+    }
+}
+
+#[napi]
+pub fn media_encrypt_begin(id: BigInt, media_key: Buffer, info: String) -> Result<u64> {
+    let id = id.get_u64().1;
+    guard(move || media_begin(id, &media_key, &info, false))
+}
+
+#[napi]
+pub fn media_decrypt_begin(id: BigInt, media_key: Buffer, info: String) -> Result<u64> {
+    let id = id.get_u64().1;
+    guard(move || media_begin(id, &media_key, &info, true))
+}
+
+#[napi]
+pub fn media_encrypt_update_into(
+    id: BigInt,
+    session: BigInt,
+    chunk: Buffer,
+    out: Buffer,
+) -> Result<u32> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        media_into(id, session, PENDING_MEDIA_ENC_UPDATE, &mut out, |state| match state {
+            media::MediaSession::Enc(stream) => stream.update(&chunk),
+            media::MediaSession::Dec(_) => {
+                Err("MEDIA_SESSION_KIND: session is a decrypt session".to_string())
+            }
+        })
+    })
+}
+
+#[napi]
+pub fn media_decrypt_update_into(
+    id: BigInt,
+    session: BigInt,
+    chunk: Buffer,
+    out: Buffer,
+) -> Result<u32> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        media_into(id, session, PENDING_MEDIA_DEC_UPDATE, &mut out, |state| match state {
+            media::MediaSession::Dec(stream) => stream.update(&chunk),
+            media::MediaSession::Enc(_) => {
+                Err("MEDIA_SESSION_KIND: session is an encrypt session".to_string())
+            }
+        })
+    })
+}
+
+/// Finish an encrypt session. The session is consumed when the finish
+/// runs (its result is self-contained); the output layout is
+/// `u32be finalCtLen + finalCt + mac(10) + fileSha256(32) +
+/// fileEncSha256(32) + u64be fileLength`.
+#[napi]
+pub fn media_encrypt_finish_into(id: BigInt, session: BigInt, out: Buffer) -> Result<u32> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        let mut cores = lock_registry();
+        let core = match cores.get_mut(&id) {
+            Some(core) => core,
+            None => {
+                return Err(Error::from_reason(format!(
+                    "CORE_NOT_FOUND: no live core with id {id}"
+                )))
+            }
+        };
+        if let Some(written) = serve_pending(core, PENDING_MEDIA_ENC_FINISH, &mut out)? {
+            return Ok(written);
+        }
+        let mut state = match core.media_sessions.remove(&session) {
+            Some(state) => state,
+            None => {
+                return Err(Error::from_reason(format!(
+                    "MEDIA_SESSION_NOT_FOUND: core {id} has no media session {session}"
+                )))
+            }
+        };
+        let fin = match &mut state {
+            media::MediaSession::Enc(stream) => stream.finish().map_err(Error::from_reason)?,
+            media::MediaSession::Dec(_) => {
+                return Err(Error::from_reason(
+                    "MEDIA_SESSION_KIND: session is a decrypt session".to_string(),
+                ))
+            }
+        };
+        let total = 4 + fin.final_ct.len() + media::MAC_LEN + 64 + 8;
+        let mut data = Vec::with_capacity(total);
+        data.extend_from_slice(&(fin.final_ct.len() as u32).to_be_bytes());
+        data.extend_from_slice(&fin.final_ct);
+        data.extend_from_slice(&fin.mac);
+        data.extend_from_slice(&fin.file_sha256);
+        data.extend_from_slice(&fin.file_enc_sha256);
+        data.extend_from_slice(&fin.file_length.to_be_bytes());
+        Ok(stash_or_write(core, PENDING_MEDIA_ENC_FINISH, &mut out, data))
+    })
+}
+
+/// Finish a decrypt session: verifies the MAC and releases the final
+/// plaintext tail. Output layout: `u8 tailLen + tail`. Verdict
+/// failures are thrown (the session is consumed either way — a failed
+/// stream is dead, mirroring the TS transform erroring out).
+#[napi]
+pub fn media_decrypt_finish_into(id: BigInt, session: BigInt, out: Buffer) -> Result<u32> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        let mut cores = lock_registry();
+        let core = match cores.get_mut(&id) {
+            Some(core) => core,
+            None => {
+                return Err(Error::from_reason(format!(
+                    "CORE_NOT_FOUND: no live core with id {id}"
+                )))
+            }
+        };
+        if let Some(written) = serve_pending(core, PENDING_MEDIA_DEC_FINISH, &mut out)? {
+            return Ok(written);
+        }
+        let mut state = match core.media_sessions.remove(&session) {
+            Some(state) => state,
+            None => {
+                return Err(Error::from_reason(format!(
+                    "MEDIA_SESSION_NOT_FOUND: core {id} has no media session {session}"
+                )))
+            }
+        };
+        let tail = match &mut state {
+            media::MediaSession::Dec(stream) => stream.finish().map_err(Error::from_reason)?,
+            media::MediaSession::Enc(_) => {
+                return Err(Error::from_reason(
+                    "MEDIA_SESSION_KIND: session is an encrypt session".to_string(),
+                ))
+            }
+        };
+        let mut data = Vec::with_capacity(1 + tail.len());
+        data.push(tail.len() as u8);
+        data.extend_from_slice(&tail);
+        Ok(stash_or_write(core, PENDING_MEDIA_DEC_FINISH, &mut out, data))
+    })
+}
+
+#[napi]
+pub fn media_session_destroy(id: BigInt, session: BigInt) -> Result<bool> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut cores = lock_registry();
+        match cores.get_mut(&id) {
+            Some(core) => Ok(core.media_sessions.remove(&session).is_some()),
+            None => Err(Error::from_reason(format!(
+                "CORE_NOT_FOUND: no live core with id {id}"
+            ))),
+        }
+    })
+}

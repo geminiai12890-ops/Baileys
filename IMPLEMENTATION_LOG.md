@@ -867,3 +867,166 @@ outcomes below are fresh runs in this session).
   interoperable in both directions for sessions and sender keys, LID
   cache bounded, §11 bindings honoured. Next per design: R-5 media
   crypto.
+
+## Phase 6 — R-5 media crypto in Rust
+
+Skills: executing-plans (phase completed incl. all in-phase follow-ups
+before reporting, per Jev's standing rule), test-driven-development
+(parity harness written first, watched failing on the missing bridge
+exports), systematic-debugging (the zero-length into-pattern collision;
+the bench-fairness audit; the target-cpu A/B), verification-before-
+completion (all numbers and test outcomes below are fresh runs in
+this session).
+
+- **Semantics ported (from `src/Utils/messages-media.ts`, read before
+  writing):** `getMediaKeys` = HKDF-SHA256(mediaKey, 112,
+  `WhatsApp <X> Keys` via MEDIA_HKDF_KEY_MAPPING), iv [0,16),
+  cipherKey [16,48), macKey [48,80). Encrypt (`encryptedStream`) =
+  AES-256-CBC/PKCS7, HMAC-SHA256(macKey) seeded with the iv, file =
+  ct || mac[0..10], fileSha256 = SHA256(plaintext), fileEncSha256 =
+  SHA256(ct || mac). Decrypt (`downloadEncryptedContent`, full
+  downloads) holds back the tail, and its `final` checks, in order:
+  held-back bytes != exactly whole blocks + 10 MAC bytes → Boom 400
+  'Media file is truncated or malformed'; MAC compare → 'Media MAC
+  mismatch'; no cipher ever created → 'Media file is empty'; Node
+  padding errors propagate. The Rust port reproduces that order and
+  those verdicts as structured codes (MEDIA_TRUNCATED /
+  MEDIA_MAC_MISMATCH / MEDIA_EMPTY / MEDIA_DECRYPT).
+- **Library evaluation (Jev's rule: a library only on a genuine
+  obstacle, evaluated and logged).** HKDF/HMAC/SHA-256 reuse the
+  hkdf/hmac/sha2 crates already pinned for R-2 — no new dependency
+  there (and HKDF parity with the whatsapp-rust-bridge `hkdf` that
+  TS itself calls is proven for all 19 media types, so the bridge's
+  implicit zero-salt convention matches). The one genuine gap was an
+  AES block cipher: added **`aes = "=0.8.4"`** (RustCrypto, MIT OR
+  Apache-2.0, the same crate aes-gcm already builds on; pinned
+  exactly, lockfile updated). The `cbc` crate was evaluated and NOT
+  adopted: its padded API is one-shot `Vec` only, and its block-mode
+  API offers nothing over CBC chaining + PKCS7 written as glue on
+  the `aes` block functions — the R-2 precedent (XEdDSA glue over
+  curve25519-dalek). Chaining glue is ~30 lines and is parity-proven
+  at every block edge below. Nothing else was needed.
+- **Implementation** (`native/src/media.rs`, state in the
+  ConnectionCore as sessions keyed by a u64 session id, B2):
+  stateless exports `mediaKeys` (the raw 112-byte expansion),
+  `mediaEncryptFullInto`/`Size` (envelope: encLen + ct||mac +
+  fileSha256 + fileEncSha256) and `mediaDecryptInto`/`Size` follow
+  the into-pattern (pure functions; sizing re-runs are safe);
+  streaming sessions (`mediaEncryptBegin/UpdateInto/FinishInto`,
+  `mediaDecryptBegin/UpdateInto/FinishInto`, `mediaSessionDestroy`)
+  use the established stash discipline (run once, stash on a
+  too-small buffer, `noisePendingSize` reports it, kind mismatch is
+  a structured error). Encrypt sessions emit whole blocks only;
+  decrypt sessions hold back the final block + MAC, so `finish` is
+  the single MAC-verification point. The decrypt one-shot is built
+  on the same stream code as the chunked path — semantics cannot
+  drift between them. TS side: `getMediaKeysHybrid`,
+  `encryptMediaHybrid`, `decryptMediaHybrid`,
+  `createMediaEncryptorHybrid`, `createMediaDecryptorHybrid` +
+  routing stats in `src/Hybrid/bridge.ts`, gated by
+  `BAILEYS_HYBRID_MEDIA=1`, default off, null when disabled. No
+  existing call sites rewired; HTTP/host/directPath policy stays in
+  TS-6 untouched (§11).
+- **§11 bindings honoured:** MAC verification is a distinct,
+  non-skippable step inside the Rust decrypt path — there is no
+  parameter to disable it (GHSA-j837-5w38-8ccf). Chunked decrypt
+  emits plaintext before the verdict exactly like the TS transform;
+  the bridge types and `native/README.md` state that this data is
+  UNTRUSTED until `finish()` succeeds, and the parity harness
+  asserts the shape (data emitted, then finish throws on a corrupted
+  MAC). Verdicts are thrown, never masked by a TS fallback (the R-3
+  PROTO_DECODE precedent); the fallback decision is made before an
+  op/session starts, never mid-stream (the R-4 precedent). A decrypt
+  session is consumed by `finish()` on success and on failure. No
+  key material in any error string (asserted in the harness). A
+  broken stream surfaces as a structured error — the state machine
+  has no panic path on adversarial input (all slicing is
+  length-checked; GHSA-mpch-h3qj-2v56).
+- **TDD + parity** (`native/media-parity.test.mjs`, RED first on the
+  missing exports): **10 groups pass** — flag-off null contract;
+  key parity for **all 19 media types**; one-shot cross-compat for
+  every type × sizes {0, 1, 15, 16, 17, 1000} with **byte-identical**
+  ciphertext (media encryption is deterministic — the IV derives
+  from the media key); one-shot at 64 KB and 1 MB+13; chunked
+  encrypt with seeded-random boundaries byte-identical to one-shot
+  and TS-decryptable; chunked decrypt with random boundaries and a
+  1-byte dribble; the streaming-trust shape above; the one-shot
+  negative taxonomy (bit-flipped ct → MAC_MISMATCH, bit-flipped MAC
+  → MAC_MISMATCH, dropped byte / empty file / MAC stripped →
+  TRUNCATED, wrong key → MAC_MISMATCH, empty media key →
+  MEDIA_BAD_INPUT, MAC-valid empty file → MEDIA_EMPTY, bad PKCS7
+  padding under a valid MAC → MEDIA_DECRYPT); chunked negatives
+  (truncated stream, flipped byte → verdicts at finish); no key
+  material in errors; routing stats move.
+- **Systematic debugging — two finds.** (1) The into-pattern's
+  0 = too-small signal collides with legitimately empty outputs:
+  one-shot decrypt of a 0-byte plaintext and streaming updates that
+  emit nothing (partial block held) both return 0. Fixed in the
+  bridge, not the pattern: decrypt disambiguates via the pure size
+  query (a data-sized output buffer can never be too small), and
+  session calls treat "0 with no pending stash" as an empty result.
+  (2) The first bench compared against TS references that omitted
+  work the real TS path does (decrypt without its HMAC pass, encrypt
+  without the second SHA-256) — the references were corrected to the
+  full semantics before any number was recorded.
+- **Benchmark** (`bench/media-bench.mjs`, median of 3, full-semantics
+  TS references, sink-consumed): with the generic x86-64 build the
+  Rust path measured 0.69–0.93× of TS — root cause: with the generic
+  target the `aes`/`sha2` crates use software backends (no AES-NI /
+  SHA-NI codegen). **`build.sh` now compiles with
+  `target-cpu=native`** (the addon is built per deployment by that
+  script, never shipped prebuilt, so non-portability costs nothing;
+  this is exactly the design §10.5 hardware-crypto gate). Final
+  numbers on the native build: encrypt 64 KB 0.99×, 1 MB 0.98×,
+  16 MB 0.88× one-shot (chunked 0.94–0.97×); decrypt 64 KB 0.98×,
+  1 MB 0.94×, 16 MB 0.72× one-shot (chunked 0.90×). Honest summary:
+  the bridge is at **parity with Node/OpenSSL, not ahead of it** —
+  media crypto in TS was already native code (OpenSSL), so R-5's
+  win is the design's other axis: the work leaves the event loop and
+  streams with flat memory (below), it is not a throughput win, and
+  no number here should be cited as one. The 16 MB one-shot decrypt
+  ratio is the noisiest single figure (the chunked path measures
+  0.90× in the same run; this VM's 3–7× round variance is recorded
+  in Phase 3).
+- **Design gate evidence (hash identity + flat RAM):** a 100 MB
+  payload encrypted chunked (64 KiB) produces fileSha256 and
+  fileEncSha256 identical to the one-shot path, and an independently
+  streamed SHA-256 over the emitted ct||mac matches fileEncSha256.
+  A 256 MB stream generated chunk-by-chunk (never held in memory)
+  ran with RSS *falling* 347 → 167 MB across the run (GC of the
+  earlier one-shot buffers) — the streaming path itself holds only
+  chunk-sized buffers, i.e. memory is flat against file size. The
+  1 GB design-gate size was not run end-to-end; 100 MB identity +
+  256 MB flat-RAM streaming is the evidence recorded, and the
+  remaining step to 1 GB is file I/O, which stays in TS-6.
+- **Verification (fresh, final state, all under the target-cpu=
+  native build):** media parity **10/10 groups**; R-1 codec parity
+  **243/243** + codec routing; R-2 noise interop **all passed**;
+  R-3 proto parity **620/620** + proto routing; R-4 signal interop
+  **19/19** + signal state **4/4**; Task 1 smoke **all passed**;
+  cargo release build **zero warnings**; `npm run build` exit 0;
+  full jest **505/505 tests, 36/36 suites**. (One invocation note:
+  signal-interop must be run as `BAILEYS_HYBRID_SIGNAL=1 node
+  native/signal-interop.test.mjs`, as its header says; run without
+  the env it fails its own availability assert — my loop initially
+  did exactly that, and the failure was the harness contract, not a
+  regression.) eslint on bridge.ts: the file is eslint-ignored in
+  this repo (0 errors; tsc is the gate and is green).
+- **Shortcomings named, not hidden:** (1) Throughput parity, not a
+  win (above) — anyone enabling BAILEYS_HYBRID_MEDIA today buys
+  event-loop relief and flat streaming memory, not MB/s. (2) The
+  design's 1 GB gate size was verified by composition (100 MB hash
+  identity + 256 MB flat-RAM streaming), not by a single 1 GB run.
+  (3) Range downloads (startByte/endByte) are out of scope by
+  design — TS cannot MAC-verify them either (documented in the TS
+  source); the bridge covers full files only. Nothing else is
+  outstanding: no socket/media call sites were rewired (by design),
+  the flag remains default-off.
+
+## Not done / next
+
+- No push performed (main agent pushes via GitHub API after review).
+- Phase 6 / R-5 is complete: media crypto in Rust with byte-identical
+  encryption, the full MAC verdict taxonomy, chunked streaming with
+  flat memory, and §11's non-skippable MAC verification. Next per
+  design: R-6 history sync processor.
