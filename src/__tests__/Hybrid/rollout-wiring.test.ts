@@ -13,6 +13,7 @@ import { pipeline } from 'stream/promises'
 import { deflateSync, gzipSync } from 'zlib'
 import { proto } from '../../../WAProto/index.js'
 import { NOISE_WA_HEADER } from '../../Defaults'
+import { randomBytes } from 'crypto'
 import http from 'http'
 import type { AddressInfo } from 'net'
 import {
@@ -23,6 +24,9 @@ import {
 	getMediaRoutingStats,
 	makeNoiseHandlerForSocket
 } from '../../Hybrid/bridge'
+import { getAppStateRoutingStats } from '../../Hybrid/bridge'
+import type { LTHashState, WAPatchCreate } from '../../Types'
+import { decodePatches, decodeSyncdSnapshot, encodeSyncdPatch, newLTHashState } from '../../Utils/chat-utils'
 import { downloadAndProcessHistorySyncNotification } from '../../Utils/history'
 import { downloadEncryptedContent, encryptedStream, getMediaKeys } from '../../Utils/messages-media'
 import type { KeyPair } from '../../Types'
@@ -698,5 +702,145 @@ describe('Fase 10 wiring: media crypto', () => {
 			expect(tsResult).toEqual({ ok: false, error: 'Media MAC mismatch' })
 			expect(hybridResult).toEqual({ ok: false, error: 'Media MAC mismatch' })
 		})
+	})
+})
+
+describe('Fase 10 wiring: app-state sync', () => {
+	const keyIdBytes = randomBytes(8)
+	const keyIdB64 = keyIdBytes.toString('base64')
+	const keyData = randomBytes(32)
+	const fetcher = async (id: string) => (id === keyIdB64 ? { keyData } : null)
+
+	const patchCreate = (n: number): WAPatchCreate => ({
+		type: 'critical_block',
+		index: ['setting', `key-${n}`],
+		syncAction: { value: { localeSetting: { locale: `en_${n}` } } } as never,
+		apiVersion: 3,
+		operation: proto.SyncdMutation.SyncdOperation.SET
+	})
+
+	const buildChain = async () => {
+		const s0 = newLTHashState()
+		const e1 = await encodeSyncdPatch(patchCreate(1), keyIdB64, s0, fetcher)
+		const e2 = await encodeSyncdPatch(patchCreate(2), keyIdB64, e1.state, fetcher)
+		const stamp = (e: typeof e1) => ({ ...e.patch, version: { version: e.state.version } }) as proto.ISyncdPatch
+		return { s0, e1, e2, patches: [stamp(e1), stamp(e2)] }
+	}
+
+	const runDecode = async (patches: proto.ISyncdPatch[], initial: LTHashState, fetch = fetcher, validateMacs = true) =>
+		decodePatches('critical_block', patches, initial, fetch, {}, undefined, undefined, validateMacs)
+
+	it('decodePatches applies a clean chain identically through Rust', async () => {
+		const { s0, patches } = await buildChain()
+		setFlags({})
+		const expected = await runDecode(structuredClone(patches), structuredClone(s0))
+
+		const before = getAppStateRoutingStats()
+		setFlags({ BAILEYS_HYBRID_APPSTATE: '1' })
+		const actual = await runDecode(structuredClone(patches), structuredClone(s0))
+		const after = getAppStateRoutingStats()
+
+		expect(after.rustPatches - before.rustPatches).toBe(2)
+		expect(actual.state).toEqual(expected.state)
+		expect(actual.mutationMap).toEqual(expected.mutationMap)
+	})
+
+	it('decodePatches skips a patch-MAC-invalid patch and still applies the next one, identically', async () => {
+		const { s0, patches } = await buildChain()
+		const tampered = structuredClone(patches)
+		const mac = Buffer.from(tampered[0]!.patchMac!)
+		mac[0] = mac[0]! ^ 0xff
+		tampered[0]!.patchMac = mac
+
+		setFlags({})
+		const expected = await runDecode(structuredClone(tampered), structuredClone(s0))
+		setFlags({ BAILEYS_HYBRID_APPSTATE: '1' })
+		const actual = await runDecode(structuredClone(tampered), structuredClone(s0))
+
+		expect(actual.state).toEqual(expected.state)
+		expect(actual.mutationMap).toEqual(expected.mutationMap)
+		// only the second patch's mutation survives on both paths
+		expect(Object.keys(actual.mutationMap)).toEqual(Object.keys(expected.mutationMap))
+		expect(Object.keys(actual.mutationMap)).toHaveLength(1)
+	})
+
+	it('decodePatches handles an index-MAC-invalid patch identically (state keeps version only)', async () => {
+		const { s0, patches } = await buildChain()
+		const tampered = structuredClone(patches)
+		const blob = Buffer.from(tampered[1]!.mutations![0]!.record!.index!.blob!)
+		blob[0] = blob[0]! ^ 0xff
+		tampered[1]!.mutations![0]!.record!.index!.blob = blob
+
+		setFlags({})
+		const expected = await runDecode(structuredClone(tampered), structuredClone(s0))
+		setFlags({ BAILEYS_HYBRID_APPSTATE: '1' })
+		const actual = await runDecode(structuredClone(tampered), structuredClone(s0))
+
+		expect(actual.state).toEqual(expected.state)
+		expect(actual.mutationMap).toEqual(expected.mutationMap)
+	})
+
+	it('decodePatches throws the missing-key Boom (with the patch as data.msg) on both paths', async () => {
+		const { s0, patches } = await buildChain()
+		const noKeys = async () => null
+
+		setFlags({})
+		const tsError = await runDecode(structuredClone(patches), structuredClone(s0), noKeys).catch(e => e)
+		setFlags({ BAILEYS_HYBRID_APPSTATE: '1' })
+		const hybridError = await runDecode(structuredClone(patches), structuredClone(s0), noKeys).catch(e => e)
+
+		expect(tsError.message).toContain('to decode patch')
+		expect(hybridError.message).toBe(tsError.message)
+		expect(hybridError.data?.isMissingKey).toBe(true)
+		expect(hybridError.data?.msg).toEqual(tsError.data?.msg)
+	})
+
+	it('decodeSyncdSnapshot returns identical state and mutations through Rust', async () => {
+		const { e1 } = await buildChain()
+		const snapshot: proto.ISyncdSnapshot = {
+			version: { version: e1.state.version },
+			keyId: { id: keyIdBytes },
+			mac: e1.patch.snapshotMac,
+			records: e1.patch.mutations!.map(m => m.record!)
+		}
+
+		setFlags({})
+		const expected = await decodeSyncdSnapshot('critical_block', structuredClone(snapshot), fetcher, undefined)
+		const before = getAppStateRoutingStats()
+		setFlags({ BAILEYS_HYBRID_APPSTATE: '1' })
+		const actual = await decodeSyncdSnapshot('critical_block', structuredClone(snapshot), fetcher, undefined)
+		const after = getAppStateRoutingStats()
+
+		expect(after.rustSnapshots - before.rustSnapshots).toBe(1)
+		expect(actual.state).toEqual(expected.state)
+		expect(actual.mutationMap).toEqual(expected.mutationMap)
+	})
+
+	it('encodeSyncdPatch through Rust yields a patch TS decodes back to the encoder state', async () => {
+		const { s0 } = await buildChain()
+		setFlags({})
+		const tsEncoded = await encodeSyncdPatch(patchCreate(9), keyIdB64, structuredClone(s0), fetcher)
+
+		const before = getAppStateRoutingStats()
+		setFlags({ BAILEYS_HYBRID_APPSTATE: '1' })
+		const hybridEncoded = await encodeSyncdPatch(patchCreate(9), keyIdB64, structuredClone(s0), fetcher)
+		const after = getAppStateRoutingStats()
+
+		expect(after.rustEncodes - before.rustEncodes).toBe(1)
+		// the encode IV is random per call and the LTHash mixes the
+		// IV-dependent value MAC, so two independent encodes never
+		// produce equal states — not even TS vs TS. Equivalence is:
+		// same version arithmetic, and each patch decodes (via TS) back
+		// to exactly the state its own encoder reported, with identical
+		// plaintext mutations.
+		expect(hybridEncoded.state.version).toBe(tsEncoded.state.version)
+
+		setFlags({})
+		const stamp = (p: proto.ISyncdPatch, v: number) => ({ ...p, version: { version: v } }) as proto.ISyncdPatch
+		const fromTs = await runDecode([stamp(tsEncoded.patch, tsEncoded.state.version)], structuredClone(s0))
+		const fromHybrid = await runDecode([stamp(hybridEncoded.patch, hybridEncoded.state.version)], structuredClone(s0))
+		expect(fromTs.state).toEqual(tsEncoded.state)
+		expect(fromHybrid.state).toEqual(hybridEncoded.state)
+		expect(fromHybrid.mutationMap).toEqual(fromTs.mutationMap)
 	})
 })

@@ -1,6 +1,13 @@
 import { Boom } from '@hapi/boom'
 import { expandAppStateKeys } from 'whatsapp-rust-bridge'
 import { proto } from '../../WAProto/index.js'
+import {
+	applyAppStatePatchHybrid,
+	applyAppStateSnapshotHybrid,
+	encodeAppStatePatchHybrid,
+	isHybridEnabled,
+	type AppStateKeyInput
+} from '../Hybrid/bridge'
 import type {
 	BaileysEventEmitter,
 	Chat,
@@ -160,6 +167,62 @@ export const isAppStateSyncIrrecoverable = (error: any, attempts: number): boole
 	return attempts >= MAX_SYNC_ATTEMPTS || error?.name === 'TypeError'
 }
 
+/**
+ * Fase 10 wiring (R-7) key collection: fetch every key a patch or
+ * snapshot references, in caller-specified order, for one bridge call.
+ * A key the fetcher cannot find is reported in `missingIds` (the
+ * engine decides which missing key matters first, mirroring the TS
+ * check order). Two cases the engine cannot reproduce are reported
+ * as `unwireable` so the caller keeps the TS path for that unit: a
+ * fetch that fails with a non-missing-key error (TS skips just the
+ * affected record) and a key record present without keyData (TS
+ * raises a TypeError from key expansion). A missing-key error thrown
+ * by the fetcher itself propagates, exactly as it does in TS.
+ */
+const collectAppStateKeys = async (
+	keyIds: (Uint8Array | null | undefined)[],
+	getAppStateSyncKey: FetchAppStateSyncKey
+): Promise<{ keys: AppStateKeyInput[]; missingIds: Set<string>; unwireable: boolean }> => {
+	const keys: AppStateKeyInput[] = []
+	const missingIds = new Set<string>()
+	const seen = new Set<string>()
+	let unwireable = false
+	for (const keyId of keyIds) {
+		if (!keyId) {
+			continue
+		}
+
+		const base64Key = Buffer.from(keyId).toString('base64')
+		if (seen.has(base64Key)) {
+			continue
+		}
+
+		seen.add(base64Key)
+
+		let keyObj: proto.Message.IAppStateSyncKeyData | null | undefined
+		try {
+			keyObj = await getAppStateSyncKey(base64Key)
+		} catch (err) {
+			if (isMissingKeyError(err)) {
+				throw err
+			}
+
+			unwireable = true
+			continue
+		}
+
+		if (keyObj?.keyData) {
+			keys.push({ keyId: Buffer.from(keyId), keyData: keyObj.keyData })
+		} else if (keyObj) {
+			unwireable = true
+		} else {
+			missingIds.add(base64Key)
+		}
+	}
+
+	return { keys, missingIds, unwireable }
+}
+
 export const encodeSyncdPatch = async (
 	{ type, index, syncAction, apiVersion, operation }: WAPatchCreate,
 	myAppStateKeyId: string,
@@ -169,6 +232,26 @@ export const encodeSyncdPatch = async (
 	const key = !!myAppStateKeyId ? await getAppStateSyncKey(myAppStateKeyId) : undefined
 	if (!key) {
 		throw new Boom(`myAppStateKey ("${myAppStateKeyId}") not present`, { data: { isMissingKey: true } })
+	}
+
+	// Fase 10 wiring (R-7): with BAILEYS_HYBRID_APPSTATE=1 the encode
+	// runs in Rust. The key fetch above already reproduced the TS
+	// missing-key contract; a key record without keyData stays on TS
+	// (its expansion raises there, as in stock).
+	if (isHybridEnabled('appstate') && key.keyData) {
+		const hybrid = encodeAppStatePatchHybrid({
+			patch: { type, index, syncAction, apiVersion, operation },
+			keyId: Buffer.from(myAppStateKeyId, 'base64'),
+			keyData: key.keyData,
+			state
+		})
+		if (hybrid) {
+			if (hybrid.status === 'missing-key' || !hybrid.patch || !hybrid.state) {
+				throw new Boom(`myAppStateKey ("${myAppStateKeyId}") not present`, { data: { isMissingKey: true } })
+			}
+
+			return { patch: hybrid.patch, state: hybrid.state }
+		}
 	}
 
 	const encKeyId = Buffer.from(myAppStateKeyId, 'base64')
@@ -433,6 +516,67 @@ export const decodeSyncdSnapshot = async (
 	const mutationMap: ChatMutationMap = {}
 	const areMutationsRequired = typeof minimumVersionNumber === 'undefined' || newState.version > minimumVersionNumber
 
+	// Fase 10 wiring (R-7): with BAILEYS_HYBRID_APPSTATE=1 the snapshot
+	// decode runs in Rust and its structured statuses map onto this
+	// function's TS control flow exactly.
+	if (isHybridEnabled('appstate')) {
+		const recordKeyIds = (snapshot.records ?? []).map(record => record.keyId?.id)
+		const collected = await collectAppStateKeys([snapshot.keyId?.id, ...recordKeyIds], getAppStateSyncKey)
+		if (!collected.unwireable) {
+			const hybrid = applyAppStateSnapshotHybrid(
+				name,
+				Buffer.from(proto.SyncdSnapshot.encode(snapshot as proto.SyncdSnapshot).finish()),
+				collected.keys,
+				{ validateMacs, collectMutations: areMutationsRequired }
+			)
+			if (hybrid) {
+				const foldMutations = () => {
+					for (const mutation of hybrid.mutations) {
+						const index = mutation.syncAction.index?.toString()
+						mutationMap[index!] = mutation
+					}
+				}
+
+				switch (hybrid.status) {
+					case 'applied':
+						foldMutations()
+						return { state: hybrid.state!, mutationMap }
+					case 'snapshot-mac-invalid':
+						foldMutations()
+						logger?.warn(
+							{ name, version: hybrid.state!.version },
+							'LTHash verification failed on snapshot, continuing with partial state'
+						)
+						return { state: hybrid.state!, mutationMap }
+					case 'index-mac-invalid':
+						throw new Boom('HMAC index verification failed')
+					case 'missing-key': {
+						const firstMissingRecord = recordKeyIds
+							.map(keyId => (keyId ? Buffer.from(keyId).toString('base64') : undefined))
+							.find(base64Key => base64Key && collected.missingIds.has(base64Key))
+						if (firstMissingRecord) {
+							throw new Boom(`failed to find key "${firstMissingRecord}" to decode mutation`, {
+								data: { isMissingKey: true, msgMutations: snapshot.records }
+							})
+						}
+
+						const base64Key = Buffer.from(snapshot.keyId!.id!).toString('base64')
+						throw new Boom(`failed to find key "${base64Key}" to decode mutation`, {
+							data: { isMissingKey: true }
+						})
+					}
+					case 'malformed':
+						// TS reaches this via a TypeError out of the
+						// record decode; the chats layer branches on the
+						// TypeError name for irrecoverability, so keep it.
+						throw new TypeError('malformed app-state snapshot')
+					default:
+						break
+				}
+			}
+		}
+	}
+
 	const { hash, indexValueMap } = await decodeSyncdMutations(
 		snapshot.records!,
 		newState,
@@ -506,6 +650,108 @@ export const decodePatches = async (
 
 		newState.version = patchVersion
 		const shouldMutate = typeof minimumVersionNumber === 'undefined' || patchVersion > minimumVersionNumber
+
+		// Fase 10 wiring (R-7): with BAILEYS_HYBRID_APPSTATE=1 the patch
+		// decode runs in Rust and its structured statuses map onto this
+		// loop's TS control flow exactly — same state adoption, same
+		// warnings, same mutation clearing, same missing-key Booms.
+		let hybridSettled: 'none' | 'done' | 'continue' | 'break' = 'none'
+		if (isHybridEnabled('appstate')) {
+			const recordKeyIds = (syncd.mutations ?? []).map(mutation => mutation.record?.keyId?.id)
+			const collected = await collectAppStateKeys([keyId?.id, ...recordKeyIds], getAppStateSyncKey)
+			if (!collected.unwireable) {
+				const hybrid = applyAppStatePatchHybrid(
+					name,
+					newState,
+					Buffer.from(proto.SyncdPatch.encode(syncd as proto.SyncdPatch).finish()),
+					collected.keys,
+					{ validateMacs, collectMutations: shouldMutate }
+				)
+				if (hybrid) {
+					const foldMutations = () => {
+						for (const mutation of hybrid.mutations) {
+							const index = mutation.syncAction.index?.toString()
+							mutationMap[index!] = mutation
+						}
+					}
+					const adoptState = () => {
+						newState.hash = hybrid.state!.hash
+						newState.indexValueMap = hybrid.state!.indexValueMap
+					}
+					const warnSkip = (message: string) => {
+						logger?.warn({ name, version: patchVersion, error: message }, 'failed to decode patch, skipping')
+					}
+
+					switch (hybrid.status) {
+						case 'applied':
+							foldMutations()
+							adoptState()
+							hybridSettled = 'done'
+							break
+						case 'applied-snapshot-mac-mismatch':
+							foldMutations()
+							adoptState()
+							logger?.warn(
+								{ name, version: newState.version },
+								'LTHash verification failed, skipping remaining patches'
+							)
+							hybridSettled = 'break'
+							break
+						case 'patch-mac-invalid':
+							adoptState()
+							warnSkip('Invalid patch mac')
+							hybridSettled = 'continue'
+							break
+						case 'index-mac-invalid':
+							foldMutations()
+							adoptState()
+							warnSkip('HMAC index verification failed')
+							hybridSettled = 'continue'
+							break
+						case 'malformed':
+							foldMutations()
+							if (hybrid.state) {
+								adoptState()
+							}
+
+							warnSkip('malformed app-state patch')
+							hybridSettled = 'continue'
+							break
+						case 'missing-key': {
+							const mainBase64 = keyId?.id ? Buffer.from(keyId.id).toString('base64') : undefined
+							if (validateMacs && mainBase64 && collected.missingIds.has(mainBase64)) {
+								throw new Boom(`failed to find key "${mainBase64}" to decode patch`, {
+									data: { isMissingKey: true, msg: syncd }
+								})
+							}
+
+							const firstMissingRecord = recordKeyIds
+								.map(recordKeyId => (recordKeyId ? Buffer.from(recordKeyId).toString('base64') : undefined))
+								.find(base64Key => base64Key && collected.missingIds.has(base64Key))
+							throw new Boom(`failed to find key "${firstMissingRecord}" to decode mutation`, {
+								data: { isMissingKey: true, msgMutations: syncd.mutations }
+							})
+						}
+						default:
+							break
+					}
+				}
+			}
+		}
+
+		if (hybridSettled === 'done') {
+			// clear memory used up by the mutations
+			syncd.mutations = []
+			continue
+		}
+
+		if (hybridSettled === 'continue') {
+			continue
+		}
+
+		if (hybridSettled === 'break') {
+			break
+		}
 
 		let decodeResult: { hash: Buffer; indexValueMap: LTHashState['indexValueMap'] }
 		try {
