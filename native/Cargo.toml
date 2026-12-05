@@ -1,0 +1,24 @@
+[package]
+name = "baileys-native"
+version = "0.1.0"
+edition = "2021"
+description = "Native core for the Baileys TS+Rust hybrid (Task 1 skeleton: ConnectionCore lifecycle)"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "2", default-features = false, features = ["napi8"] }
+napi-derive = "2"
+
+[build-dependencies]
+napi-build = "2"
+
+# Design §10.5: LTO + codegen-units=1 adopted; panic stays "unwind" —
+# Task 1 depends on catching panics at every entry point, so
+# panic="abort" is forbidden here.
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "unwind"
