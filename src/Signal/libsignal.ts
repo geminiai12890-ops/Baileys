@@ -5,8 +5,8 @@ import { PreKeyWhisperMessage } from 'libsignal/src/protobufs'
 import { LRUCache } from 'lru-cache'
 import {
 	createSignalHybridCore,
-	isHybridEnabled,
 	type HybridSignalCore,
+	isHybridEnabled,
 	type SignalAddressInput
 } from '../Hybrid/bridge'
 import type { LIDMapping, SignalAuthState, SignalKeyStoreWithTransaction } from '../Types'
@@ -664,10 +664,7 @@ export function makeLibSignalRepository(
 				const result = core.decrypt(parseAddr(resolved), type, Buffer.from(ciphertext))
 				await commitHybridMutations(core)
 				if (type === 'pkmsg' && (result.identityChanged || !hadIdentity)) {
-					logger.info(
-						{ jid, addr: resolved },
-						'identity key changed or new contact, session will be re-established'
-					)
+					logger.info({ jid, addr: resolved }, 'identity key changed or new contact, session will be re-established')
 				}
 
 				return result.plaintext

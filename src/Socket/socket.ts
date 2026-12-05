@@ -3,7 +3,6 @@ import { randomBytes } from 'crypto'
 import { URL } from 'url'
 import { promisify } from 'util'
 import { proto } from '../../WAProto/index.js'
-import { makeNoiseHandlerForSocket } from '../Hybrid/bridge'
 import {
 	DEF_CALLBACK_PREFIX,
 	DEF_TAG_PREFIX,
@@ -14,6 +13,7 @@ import {
 	TimeMs,
 	UPLOAD_TIMEOUT
 } from '../Defaults'
+import { makeNoiseHandlerForSocket } from '../Hybrid/bridge'
 import {
 	type LIDMapping,
 	type NewChatMessageCapInfo,

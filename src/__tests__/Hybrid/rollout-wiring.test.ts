@@ -8,14 +8,14 @@
 // Flags are process.env switches read at call time by the bridge, so
 // tests toggle them per case and always restore them.
 import { createHash } from 'crypto'
+import { randomBytes } from 'crypto'
+import http from 'http'
+import type { AddressInfo } from 'net'
 import { Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import { deflateSync, gzipSync } from 'zlib'
 import { proto } from '../../../WAProto/index.js'
 import { NOISE_WA_HEADER } from '../../Defaults'
-import { randomBytes } from 'crypto'
-import http from 'http'
-import type { AddressInfo } from 'net'
 import {
 	createDecompressorStreamHybrid,
 	createMediaDecryptorHybrid,
@@ -27,15 +27,15 @@ import {
 import { getAppStateRoutingStats, getSignalRoutingStats } from '../../Hybrid/bridge'
 import { makeLibSignalRepository } from '../../Signal/libsignal'
 import type { LTHashState, WAPatchCreate } from '../../Types'
+import type { KeyPair } from '../../Types'
 import { addTransactionCapability } from '../../Utils/auth-utils'
 import { decodePatches, decodeSyncdSnapshot, encodeSyncdPatch, newLTHashState } from '../../Utils/chat-utils'
 import { generateSignalPubKey } from '../../Utils/crypto'
-import { useMultiFileAuthState } from '../../Utils/use-multi-file-auth-state'
+import { aesDecryptGCM, aesEncryptGCM, Curve, hkdf } from '../../Utils/crypto'
 import { downloadAndProcessHistorySyncNotification } from '../../Utils/history'
 import { downloadEncryptedContent, encryptedStream, getMediaKeys } from '../../Utils/messages-media'
-import type { KeyPair } from '../../Types'
-import { aesDecryptGCM, aesEncryptGCM, Curve, hkdf } from '../../Utils/crypto'
 import { makeNoiseHandler } from '../../Utils/noise-handler'
+import { useMultiFileAuthState } from '../../Utils/use-multi-file-auth-state'
 import type { BinaryNode } from '../../WABinary'
 import { decodeBinaryNode, encodeBinaryNode } from '../../WABinary'
 import { decompressingIfRequired } from '../../WABinary/decode'
@@ -362,7 +362,7 @@ const silentLogger = () => {
 describe('Fase 10 wiring: noise handler at the socket interface', () => {
 	const runHandshake = async (
 		makeHandler: (opts: never) => {
-			processHandshake: (h: proto.IHandshakeMessage, k: KeyPair) => Uint8Array
+			processHandshake: (h: proto.HandshakeMessage, k: KeyPair) => Uint8Array
 			encrypt: (p: Uint8Array) => Uint8Array
 			finishInit: () => Promise<void> | void
 			encodeFrame: (d: Uint8Array) => Buffer
@@ -385,7 +385,7 @@ describe('Fase 10 wiring: noise handler at the socket interface', () => {
 			...(useMockRoot ? { certificateRoot: rootConfig } : {})
 		} as never)
 
-		const keyEnc = handler.processHandshake({ serverHello: hello }, clientNoise)
+		const keyEnc = handler.processHandshake(proto.HandshakeMessage.create({ serverHello: hello }), clientNoise)
 		const payload = Buffer.from('client-payload-bytes')
 		const payloadEnc = handler.encrypt(payload)
 		const finish = server.receiveClientFinish(keyEnc, payloadEnc)
@@ -421,7 +421,7 @@ describe('Fase 10 wiring: noise handler at the socket interface', () => {
 		}, true)
 
 		setFlags({})
-		const ts = await runHandshake(opts => makeNoiseHandler(opts) as never, true)
+		const ts = await runHandshake(opts => makeNoiseHandler(opts), true)
 
 		// client -> server transport frame, decrypted by each side's server
 		const node: BinaryNode = { tag: 'iq', attrs: { id: 'T1', type: 'get', xmlns: 'w:p' }, content: [] }
@@ -451,7 +451,7 @@ describe('Fase 10 wiring: noise handler at the socket interface', () => {
 		const chain = build()
 
 		const attempt = (
-			makeHandler: (opts: never) => { processHandshake: (h: proto.IHandshakeMessage, k: KeyPair) => Uint8Array }
+			makeHandler: (opts: never) => { processHandshake: (h: proto.HandshakeMessage, k: KeyPair) => Uint8Array }
 		) => {
 			const clientEph = Curve.generateKeyPair()
 			const server = new MockNoiseServer(Curve.generateKeyPair(), serverStatic)
@@ -463,13 +463,12 @@ describe('Fase 10 wiring: noise handler at the socket interface', () => {
 				// no certificateRoot: the default WhatsApp root must reject
 				// the factory chain, identically on both implementations
 			} as never)
-			return () => handler.processHandshake({ serverHello: hello }, Curve.generateKeyPair())
+			return () =>
+				handler.processHandshake(proto.HandshakeMessage.create({ serverHello: hello }), Curve.generateKeyPair())
 		}
 
 		setFlags({})
-		expect(attempt(opts => makeNoiseHandler(opts) as never)).toThrow(
-			'noise intermediate certificate signature invalid'
-		)
+		expect(attempt(opts => makeNoiseHandler(opts) as never)).toThrow('noise intermediate certificate signature invalid')
 
 		setFlags({ BAILEYS_HYBRID_NOISE: '1' })
 		expect(
@@ -533,17 +532,11 @@ describe('Fase 10 wiring: history sync processing', () => {
 	it('processes an inline payload through the Rust path with results identical to TS', async () => {
 		const payload = buildInlinePayload()
 		setFlags({})
-		const expected = await downloadAndProcessHistorySyncNotification(
-			{ initialHistBootstrapInlinePayload: payload },
-			{}
-		)
+		const expected = await downloadAndProcessHistorySyncNotification({ initialHistBootstrapInlinePayload: payload }, {})
 
 		const before = getHistoryRoutingStats()
 		setFlags({ BAILEYS_HYBRID_HISTORY: '1' })
-		const actual = await downloadAndProcessHistorySyncNotification(
-			{ initialHistBootstrapInlinePayload: payload },
-			{}
-		)
+		const actual = await downloadAndProcessHistorySyncNotification({ initialHistBootstrapInlinePayload: payload }, {})
 		const after = getHistoryRoutingStats()
 
 		expect(after.rustRuns - before.rustRuns).toBe(1)
@@ -636,7 +629,10 @@ describe('Fase 10 wiring: media crypto', () => {
 			const keys = await getMediaKeys(key, 'image')
 			const cipher = createCipheriv('aes-256-cbc', keys.cipherKey, keys.iv)
 			const ct = Buffer.concat([cipher.update(plaintext), cipher.final()])
-			const mac = createHmac('sha256', keys.macKey!).update(Buffer.concat([Buffer.from(keys.iv), ct])).digest().subarray(0, 10)
+			const mac = createHmac('sha256', keys.macKey!)
+				.update(Buffer.concat([Buffer.from(keys.iv), ct]))
+				.digest()
+				.subarray(0, 10)
 			return Buffer.concat([ct, mac])
 		}
 
@@ -863,11 +859,15 @@ describe('Fase 10 wiring: signal repository', () => {
 		const { mkdtempSync } = await import('fs')
 		const { tmpdir } = await import('os')
 		const { join } = await import('path')
-		// @ts-ignore - libsignal ships no types for the keyhelper surface
-		const libsignal = (await import('libsignal')).default
+		// libsignal ships no types for the keyhelper surface
+		const libsignal = (await import('libsignal')).default as unknown as {
+			keyhelper: {
+				generatePreKey: (id: number) => Promise<{ keyPair: { privKey: Uint8Array; pubKey: Uint8Array } }>
+			}
+		}
 		const dir = mkdtempSync(join(tmpdir(), 'baileys-f10-signal-'))
 		const { state } = await useMultiFileAuthState(dir)
-		const keys = addTransactionCapability(state.keys, silentLogger() as never, {
+		const keys = addTransactionCapability(state.keys, silentLogger(), {
 			maxCommitRetries: 5,
 			delayBetweenTriesMs: 10
 		})
@@ -891,7 +891,7 @@ describe('Fase 10 wiring: signal repository', () => {
 		}
 
 		setFlags(hybrid ? { BAILEYS_HYBRID_SIGNAL: '1' } : {})
-		const repo = makeLibSignalRepository(authState, silentLogger() as never)
+		const repo = makeLibSignalRepository(authState, silentLogger())
 		setFlags({})
 		return { jid, dir, authState, creds, repo, bundle, libsignal }
 	}
@@ -940,7 +940,7 @@ describe('Fase 10 wiring: signal repository', () => {
 			// same store (fresh core) continues the conversation without
 			// any in-core state from the first repository
 			setFlags({ BAILEYS_HYBRID_SIGNAL: '1' })
-			const bob2Repo = makeLibSignalRepository(bob.authState, silentLogger() as never)
+			const bob2Repo = makeLibSignalRepository(bob.authState, silentLogger())
 			setFlags({})
 			try {
 				const next = await alice.repo.encryptMessage({ jid: BOB_JID, data: text('after repo swap') })
@@ -983,7 +983,7 @@ describe('Fase 10 wiring: signal repository', () => {
 
 			// the consumed pre-key is deleted from the store (B3 batch)
 			const { '77': consumed } = await bob.authState.keys.get('pre-key', ['77'])
-			expect(consumed == null).toBe(true)
+			expect(consumed ?? null).toBeNull()
 		} finally {
 			cleanup(alice)
 			cleanup(bob)
@@ -1004,7 +1004,11 @@ describe('Fase 10 wiring: signal repository', () => {
 			expect(asText(pt)).toBe('group hello')
 
 			// TS -> hybrid
-			const sent2 = await alice.repo.encryptGroupMessage({ group: GROUP_JID, meId: ALICE_JID, data: text('group reply') })
+			const sent2 = await alice.repo.encryptGroupMessage({
+				group: GROUP_JID,
+				meId: ALICE_JID,
+				data: text('group reply')
+			})
 			await bob.repo.processSenderKeyDistributionMessage({
 				item: { groupId: GROUP_JID, axolotlSenderKeyDistributionMessage: sent2.senderKeyDistributionMessage },
 				authorJid: ALICE_JID

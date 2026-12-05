@@ -2281,8 +2281,8 @@ export const decryptMediaHybrid = (mediaKey: Uint8Array, mediaType: MediaType, e
 	// plaintext (the into-pattern's too-small signal collides with it).
 	// The size query — a pure re-run — disambiguates.
 	const out = Buffer.allocUnsafe(Math.max(data.length, 16))
-	let written = native.mediaDecryptInto!(key, info, data, out)
-	if (written === 0 && native.mediaDecryptSize!(key, info, data) > 0) {
+	const written = native.mediaDecryptInto(key, info, data, out)
+	if (written === 0 && native.mediaDecryptSize(key, info, data) > 0) {
 		throw new Error('mediaDecrypt: native reported a too-small buffer for a data-sized output')
 	}
 
@@ -2316,7 +2316,7 @@ const createMediaSession = (
 
 	const coreId = native.createCore()
 	try {
-		const begin = decrypt ? native.mediaDecryptBegin! : native.mediaEncryptBegin!
+		const begin = decrypt ? native.mediaDecryptBegin : native.mediaEncryptBegin
 		const sessionId = begin(coreId, asMediaBuffer(mediaKey), mediaInfoKey(mediaType))
 		// Stateful ops cannot be re-run for sizing: a too-small buffer
 		// stashes the result in the core and the retry of the same call
@@ -2340,6 +2340,7 @@ const createMediaSession = (
 
 			return Buffer.from(out.subarray(0, written))
 		}
+
 		let destroyed = false
 		return {
 			coreId,
@@ -2368,10 +2369,7 @@ const createMediaSession = (
 }
 
 /** Create a chunked media encryptor, or null when the module is off. */
-export const createMediaEncryptorHybrid = (
-	mediaKey: Uint8Array,
-	mediaType: MediaType
-): HybridMediaEncryptor | null => {
+export const createMediaEncryptorHybrid = (mediaKey: Uint8Array, mediaType: MediaType): HybridMediaEncryptor | null => {
 	const handle = createMediaSession(mediaKey, mediaType, false)
 	if (!handle) {
 		return null
@@ -2387,7 +2385,10 @@ export const createMediaEncryptorHybrid = (
 
 			const data = asMediaBuffer(chunk)
 			mediaStats.rustEncrypts++
-			return handle.callIntoSession(out => native.mediaEncryptUpdateInto!(coreId, sessionId, data, out), data.length + 32)
+			return handle.callIntoSession(
+				out => native.mediaEncryptUpdateInto!(coreId, sessionId, data, out),
+				data.length + 32
+			)
 		},
 		finish: () => {
 			if (finished) {
@@ -2417,10 +2418,7 @@ export const createMediaEncryptorHybrid = (
 }
 
 /** Create a chunked media decryptor, or null when the module is off. */
-export const createMediaDecryptorHybrid = (
-	mediaKey: Uint8Array,
-	mediaType: MediaType
-): HybridMediaDecryptor | null => {
+export const createMediaDecryptorHybrid = (mediaKey: Uint8Array, mediaType: MediaType): HybridMediaDecryptor | null => {
 	const handle = createMediaSession(mediaKey, mediaType, true)
 	if (!handle) {
 		return null
@@ -2436,7 +2434,10 @@ export const createMediaDecryptorHybrid = (
 
 			const data = asMediaBuffer(chunk)
 			mediaStats.rustDecrypts++
-			return handle.callIntoSession(out => native.mediaDecryptUpdateInto!(coreId, sessionId, data, out), data.length + 32)
+			return handle.callIntoSession(
+				out => native.mediaDecryptUpdateInto!(coreId, sessionId, data, out),
+				data.length + 32
+			)
 		},
 		finish: () => {
 			if (finished) {
@@ -2611,7 +2612,7 @@ export const processHistorySyncHybrid = async (
 	const data = asMediaBuffer(compressed)
 	const coreId = native.createCore()
 	try {
-		const session = native.historyBegin!(
+		const session = native.historyBegin(
 			coreId,
 			options.maxInflatedBytes ?? 0,
 			options.batchMaxRecords ?? 0,
@@ -2683,7 +2684,7 @@ export const processHistorySyncHybrid = async (
 						const message = proto.WebMessageInfo.decode(payload) as unknown as WAMessage
 						messages.push(message)
 						if (currentChat && currentChatMessages === 0) {
-							currentChat.messages = [{ message } as never]
+							currentChat.messages = [{ message }]
 						}
 
 						currentChatMessages++
@@ -2721,7 +2722,7 @@ export const processHistorySyncHybrid = async (
 				}
 			}
 
-			processFrame(out.subarray(0, written) as Buffer)
+			processFrame(out.subarray(0, written))
 			return true
 		}
 
@@ -2738,11 +2739,11 @@ export const processHistorySyncHybrid = async (
 		try {
 			const slice = Math.max(options.feedSliceBytes ?? 16 * 1024, 1)
 			for (let off = 0; off < data.length; off += slice) {
-				native.historyFeed!(coreId, session, data.subarray(off, Math.min(off + slice, data.length)) as Buffer)
+				native.historyFeed(coreId, session, data.subarray(off, Math.min(off + slice, data.length)))
 				await drain()
 			}
 
-			native.historyFinish!(coreId, session)
+			native.historyFinish(coreId, session)
 			// Pull until the final frame (syncType/progress) arrives.
 			for (let guard = 0; !finalHeader; guard++) {
 				if (guard > 100000) {
@@ -2750,7 +2751,7 @@ export const processHistorySyncHybrid = async (
 				}
 
 				if (!pullBatch()) {
-					const status = JSON.parse(native.historyStatus!(coreId, session)) as { drained: boolean }
+					const status = JSON.parse(native.historyStatus(coreId, session)) as { drained: boolean }
 					if (status.drained) {
 						throw new Error('history drain: processor drained without a final frame')
 					}
@@ -2760,7 +2761,7 @@ export const processHistorySyncHybrid = async (
 			}
 		} finally {
 			try {
-				native.historySessionDestroy!(coreId, session)
+				native.historySessionDestroy(coreId, session)
 			} catch {
 				// session may already be gone if the core is being torn down
 			}
@@ -2862,7 +2863,13 @@ export type AppStateRoutingStats = {
 	resyncs: number
 }
 
-const appStateStats: AppStateRoutingStats = { rustPatches: 0, rustSnapshots: 0, rustEncodes: 0, nullReturns: 0, resyncs: 0 }
+const appStateStats: AppStateRoutingStats = {
+	rustPatches: 0,
+	rustSnapshots: 0,
+	rustEncodes: 0,
+	nullReturns: 0,
+	resyncs: 0
+}
 
 export const getAppStateRoutingStats = (): AppStateRoutingStats => ({ ...appStateStats })
 
@@ -2899,7 +2906,16 @@ const runAppStateOp = (
 	wire: Uint8Array
 ): AppStateResultHybrid => {
 	const headerBytes = Buffer.from(JSON.stringify(header))
-	const input = Buffer.concat([ASF1_MAGIC, (() => { const b = Buffer.alloc(4); b.writeUInt32BE(headerBytes.length); return b })(), headerBytes, Buffer.from(wire)])
+	const input = Buffer.concat([
+		ASF1_MAGIC,
+		(() => {
+			const b = Buffer.alloc(4)
+			b.writeUInt32BE(headerBytes.length)
+			return b
+		})(),
+		headerBytes,
+		Buffer.from(wire)
+	])
 	const out = callInto(intoFn, sizeFn, input, input.length + 1024)
 	const headerLen = out.readUInt32BE(0)
 	const parsed = JSON.parse(out.subarray(4, 4 + headerLen).toString()) as AppStateHeaderOut
@@ -3247,14 +3263,14 @@ const createCompressionSession = (
 				throw new Error('COMPRESSION_BAD_INPUT: maxOutputBytes must be a u32 (0 = the 256 MiB default)')
 			}
 
-			sessionId = native.compressionInflateBegin!(coreId, format, maxOutputBytes)
+			sessionId = native.compressionInflateBegin(coreId, format, maxOutputBytes)
 		} else {
 			const level = options.level === undefined || options.level === -1 ? 6 : options.level
 			if (!Number.isInteger(level) || level < 0 || level > 9) {
 				throw new Error('COMPRESSION_BAD_INPUT: level must be an integer in 0..=9 (or -1 for the default)')
 			}
 
-			sessionId = native.compressionDeflateBegin!(coreId, format, level)
+			sessionId = native.compressionDeflateBegin(coreId, format, level)
 		}
 
 		// Stateful ops cannot be re-run for sizing: a too-small buffer
@@ -3279,6 +3295,7 @@ const createCompressionSession = (
 
 			return Buffer.from(out.subarray(0, written))
 		}
+
 		let destroyed = false
 		return {
 			coreId,
@@ -3317,10 +3334,8 @@ const createCompressionStream = (
 	}
 
 	const { native, coreId, sessionId } = handle
-	const updateInto =
-		kind === 'inflate' ? native.compressionInflateUpdateInto! : native.compressionDeflateUpdateInto!
-	const finishInto =
-		kind === 'inflate' ? native.compressionInflateFinishInto! : native.compressionDeflateFinishInto!
+	const updateInto = kind === 'inflate' ? native.compressionInflateUpdateInto! : native.compressionDeflateUpdateInto!
+	const finishInto = kind === 'inflate' ? native.compressionInflateFinishInto! : native.compressionDeflateFinishInto!
 	let finished = false
 	return {
 		format,

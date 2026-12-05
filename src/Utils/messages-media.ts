@@ -15,8 +15,8 @@ import {
 	createMediaDecryptorHybrid,
 	createMediaEncryptorHybrid,
 	getMediaKeysHybrid,
-	isHybridEnabled,
-	type HybridMediaDecryptor
+	type HybridMediaDecryptor,
+	isHybridEnabled
 } from '../Hybrid/bridge'
 import type {
 	BaileysEventMap,
