@@ -5,6 +5,7 @@ import https from 'https'
 import { BlockList, isIP, type LookupFunction } from 'net'
 import { Readable } from 'stream'
 import zlib from 'zlib'
+import { createDecompressorStreamHybrid } from '../Hybrid/bridge'
 import type { WAMediaUploadFunction, WAUrlInfo } from '../Types'
 import type { ILogger } from './logger'
 import { prepareWAMessageMedia } from './messages'
@@ -157,9 +158,14 @@ const createDecoder = (coding: string) => {
 	switch (coding) {
 		case 'gzip':
 		case 'x-gzip':
-			return zlib.createGunzip()
+			// Fase 10 wiring (R-8 site 3): with BAILEYS_HYBRID_COMPRESSION=1
+			// the Rust decoder handles gzip/deflate. This only changes the
+			// decompression engine — the SSRF guards around the fetch
+			// (7.0.2 GHSA-cwvh-p3gm-x27q) are untouched. Brotli stays on
+			// Node: the Rust core has no brotli decoder (R-8 audit).
+			return createDecompressorStreamHybrid('gzip') ?? zlib.createGunzip()
 		case 'deflate':
-			return zlib.createInflate()
+			return createDecompressorStreamHybrid('zlib') ?? zlib.createInflate()
 		case 'br':
 			return zlib.createBrotliDecompress()
 		default:

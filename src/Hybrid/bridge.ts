@@ -2,6 +2,7 @@ import Long from 'long'
 import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
+import { Transform } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { proto } from '../../WAProto/index.js'
 import { MEDIA_HKDF_KEY_MAPPING, type MediaType } from '../Defaults/index.js'
@@ -485,7 +486,15 @@ const nativeEncodeNodeStanza = (flat: Buffer): Buffer => {
 	)
 }
 
-export const encodeBinaryNodeHybrid = (node: BinaryNode): Buffer => {
+/**
+ * Rust-attempt-only encode: returns the Rust-encoded stanza, or null
+ * when the codec module is off, the native addon is unavailable, the
+ * stanza is below the encode threshold, or the native call failed.
+ * Never falls back to TS itself — this is the entry point the wired
+ * `encodeBinaryNode` in src/WABinary uses, so the TS fallback lives in
+ * exactly one place and cannot recurse.
+ */
+export const tryEncodeBinaryNodeHybrid = (node: BinaryNode): Buffer | null => {
 	// Hot path: read the flag directly instead of going through
 	// isHybridEnabled('codec'), whose per-call string building
 	// (`BAILEYS_HYBRID_${module.toUpperCase()}`) costs measurable time
@@ -504,6 +513,15 @@ export const encodeBinaryNodeHybrid = (node: BinaryNode): Buffer => {
 				// fall through to the TS codec
 			}
 		}
+	}
+
+	return null
+}
+
+export const encodeBinaryNodeHybrid = (node: BinaryNode): Buffer => {
+	const hybrid = tryEncodeBinaryNodeHybrid(node)
+	if (hybrid) {
+		return hybrid
 	}
 
 	codecStats.tsEncode++
@@ -547,7 +565,14 @@ export const getCodecDecodeMinBytes = (): number => {
  * for any reason (including the `COMPRESSED:` rejection, which the TS
  * decoder handles by inflating).
  */
-export const decodeBinaryNodeHybrid = async (stanza: Buffer): Promise<BinaryNode> => {
+/**
+ * Rust-attempt-only decode: returns the Rust-decoded node, or null
+ * when the codec module is off, the stanza is below the decode
+ * threshold (unreachable by default — the R-1 ruling keeps decode on
+ * TS), the native addon is unavailable, or the native call failed.
+ * Never falls back to TS itself; see tryEncodeBinaryNodeHybrid.
+ */
+export const tryDecodeBinaryNodeHybrid = async (stanza: Buffer): Promise<BinaryNode | null> => {
 	if (process.env.BAILEYS_HYBRID_CODEC === '1' && isNativeAvailable()) {
 		const native = loadNative()
 		if (native?.decodeNodeStanzaInto && native.decodeNodeStanzaSize && stanza.length >= getCodecDecodeMinBytes()) {
@@ -566,6 +591,15 @@ export const decodeBinaryNodeHybrid = async (stanza: Buffer): Promise<BinaryNode
 				// fall through to the TS codec
 			}
 		}
+	}
+
+	return null
+}
+
+export const decodeBinaryNodeHybrid = async (stanza: Buffer): Promise<BinaryNode> => {
+	const hybrid = await tryDecodeBinaryNodeHybrid(stanza)
+	if (hybrid) {
+		return hybrid
 	}
 
 	codecStats.tsDecode++
@@ -3300,3 +3334,54 @@ export const decompressHybrid = async (
 	format: CompressionFormat = 'zlib',
 	options: CompressionOptions = {}
 ): Promise<Buffer | null> => runOneShotCompression('inflate', data, format, options)
+
+/**
+ * Fase 10 wiring adapter: a Node `Transform` over a hybrid
+ * decompression session, shaped exactly like the `zlib` decoder
+ * streams call sites already pipe through (link-preview's
+ * decodeBody). Returns null when the compression module is off or the
+ * native addon is unavailable, so the caller keeps its Node zlib
+ * decoder. Bridge verdicts surface as stream errors, which is where
+ * zlib errors surface today; the session is destroyed on stream
+ * teardown either way.
+ */
+export const createDecompressorStreamHybrid = (
+	format: CompressionFormat,
+	options: CompressionOptions = {}
+): Transform | null => {
+	const stream = createDecompressorHybrid(format, options)
+	if (!stream) {
+		return null
+	}
+
+	return new Transform({
+		transform(chunk: Buffer, _encoding, callback) {
+			try {
+				const out = stream.update(chunk)
+				if (out.length > 0) {
+					this.push(out)
+				}
+
+				callback()
+			} catch (err) {
+				callback(err as Error)
+			}
+		},
+		flush(callback) {
+			try {
+				const out = stream.finish()
+				if (out.length > 0) {
+					this.push(out)
+				}
+
+				callback()
+			} catch (err) {
+				callback(err as Error)
+			}
+		},
+		destroy(error, callback) {
+			stream.destroy()
+			callback(error)
+		}
+	})
+}

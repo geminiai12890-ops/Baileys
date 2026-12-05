@@ -1,3 +1,4 @@
+import { tryEncodeBinaryNodeHybrid } from '../Hybrid/bridge'
 import * as constants from './constants'
 import { type FullJid, jidDecode } from './jid-utils'
 import type { BinaryNode, BinaryNodeCodingOptions } from './types'
@@ -7,6 +8,19 @@ export const encodeBinaryNode = (
 	opts: Pick<BinaryNodeCodingOptions, 'TAGS' | 'TOKEN_MAP'> = constants,
 	buffer: number[] = [0]
 ): Buffer => {
+	// Fase 10 wiring (R-1): with BAILEYS_HYBRID_CODEC=1, default-options
+	// encodes at/above the bridge threshold go through Rust. Custom
+	// coding options or a caller-supplied output buffer always stay on
+	// TS — the Rust codec implements the stock dictionaries only. With
+	// the flag off the bridge call returns null immediately and this is
+	// byte-for-byte the stock path.
+	if (opts === constants && buffer.length === 1 && buffer[0] === 0) {
+		const hybrid = tryEncodeBinaryNodeHybrid(node)
+		if (hybrid) {
+			return hybrid
+		}
+	}
+
 	const encoded = encodeBinaryNodeInner(node, opts, buffer)
 	return Buffer.from(encoded)
 }

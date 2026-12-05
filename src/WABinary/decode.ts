@@ -1,5 +1,6 @@
 import { promisify } from 'util'
 import { inflate } from 'zlib'
+import { decompressHybrid, isHybridEnabled, tryDecodeBinaryNodeHybrid } from '../Hybrid/bridge'
 import * as constants from './constants'
 import { jidEncode, type JidServer, WAJIDDomains } from './jid-utils'
 import type { BinaryNode, BinaryNodeCodingOptions } from './types'
@@ -8,6 +9,17 @@ const inflatePromise = promisify(inflate)
 
 export const decompressingIfRequired = async (buffer: Buffer) => {
 	if (2 & buffer.readUInt8()) {
+		// Fase 10 wiring (R-8 site 1): with BAILEYS_HYBRID_COMPRESSION=1
+		// the inflate runs in the Rust streaming decoder. Its verdicts
+		// (COMPRESSION_INFLATE / COMPRESSION_TOO_LARGE) reject this
+		// promise exactly where zlib errors rejected it before.
+		if (isHybridEnabled('compression')) {
+			const hybrid = await decompressHybrid(buffer.slice(1), 'zlib')
+			if (hybrid) {
+				return hybrid
+			}
+		}
+
 		buffer = await inflatePromise(buffer.slice(1))
 	} else {
 		// nodes with no compression have a 0x00 prefix, we remove that
@@ -303,6 +315,16 @@ export const decodeDecompressedBinaryNode = (
 }
 
 export const decodeBinaryNode = async (buff: Buffer): Promise<BinaryNode> => {
+	// Fase 10 wiring (R-1): the bridge attempt enforces the decode
+	// ruling — its threshold defaults to unreachable, so with stock
+	// configuration this returns null and decode stays on TS even with
+	// BAILEYS_HYBRID_CODEC=1. Only an explicit
+	// BAILEYS_HYBRID_CODEC_DECODE_MIN_BYTES override routes to Rust.
+	const hybrid = await tryDecodeBinaryNodeHybrid(buff)
+	if (hybrid) {
+		return hybrid
+	}
+
 	const decompBuff = await decompressingIfRequired(buff)
 	return decodeDecompressedBinaryNode(decompBuff, constants)
 }
