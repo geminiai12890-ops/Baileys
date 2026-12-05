@@ -1907,3 +1907,173 @@ Nothing else outstanding.
   item not met. Remaining per design: Phase 10 rollout (Fase 10:
   per-module flag enablement + the call-site wiring listed in
   Phase 9, with rollback tested per module).
+
+## Phase 11 — Rollout wiring (design Fase 10)
+
+Skills applied: executing-plans, test-driven-development (a wiring
+test per module, watched failing before the wiring existed),
+systematic-debugging (SIGILL episode, counter-lease finding),
+verification-before-completion (fresh full gates below).
+
+Contract held throughout: with all flags OFF (the default),
+behaviour is byte-for-byte and test-for-test identical to stock
+7.0.2; the full jest suite passes with flags OFF and with all flags
+ON. Per-module work lives in
+`src/__tests__/Hybrid/rollout-wiring.test.ts` (29 tests) plus the
+existing module suites run under their flags.
+
+### What was wired, per module
+
+1. **Codec** (`src/WABinary/encode.ts`, `decode.ts`): bridge gained
+   stat-neutral `tryEncodeBinaryNodeHybrid` /
+   `tryDecodeBinaryNodeHybrid` (Rust-attempt-or-null); the old
+   wrappers were rebuilt on top so the TS fallback lives in exactly
+   one place and the wired entry points cannot recurse. Encode
+   routes only for the default-options/default-buffer call shape;
+   decode stays TS per the R-1 ruling.
+2. **Compression**: `decompressingIfRequired` → bridge
+   `decompressHybrid(..., 'zlib')`; `downloadHistory`'s inflater and
+   link-preview's gzip/deflate branches → a new
+   `createDecompressorStreamHybrid` Transform adapter; brotli stays
+   Node. SSRF guards untouched (§11).
+3. **Noise** (`src/Socket/socket.ts`): `makeNoiseHandlerForSocket`
+   adapts the R-2 handler to the socket's interface (handshake
+   adaptation, per-frame decode + trace logging mirrored); selected
+   at socket creation when the flag is on; core destroyed in `end()`.
+   With the flag off the socket uses stock `makeNoiseHandler`
+   directly. `frame-dispatch.test.ts` pins the flag off locally (it
+   mocks the TS handler module; the suite isolates dispatch
+   semantics, which are handler-independent).
+4. **History** (`src/Utils/history.ts`):
+   `downloadAndProcessHistorySyncNotification` chooses the path
+   before downloading; inline payloads and downloaded blobs go to
+   `processHistorySyncHybrid`, results feed the same
+   `messaging-history.set` flow; `HISTORY_*` verdicts reject exactly
+   where the TS path throws on a corrupt blob.
+5. **Media** (`src/Utils/messages-media.ts`): `getMediaKeys`,
+   `encryptedStream`, and full-download decryption (via an internal
+   `hybridDecryptor` option; range downloads stay TS) route through
+   R-5. Verdict mapping: TRUNCATED/MAC/EMPTY → the same Boom messages
+   TS raises; plaintext stays UNTRUSTED until `finish()` succeeds.
+   TS edge behaviour was probed empirically before wiring.
+6. **App-state** (`src/Utils/chat-utils.ts`): `decodePatches`,
+   `decodeSyncdSnapshot`, `encodeSyncdPatch` route through R-7 with
+   structured statuses mapped onto the exact TS control flow
+   (mutation folding, state adoption, warnings, missing-key Booms
+   with identical `data`, snapshot TypeError preserved). A
+   `collectAppStateKeys` helper reproduces the engine's key-check
+   order; key cases the engine cannot reproduce (`unwireable`) fall
+   back per patch/snapshot to TS. The mapping later moved into
+   module-level helpers (`applySyncdPatchHybrid`,
+   `decodeSyncdSnapshotHybrid`) to satisfy max-depth.
+7. **Signal** (`src/Signal/libsignal.ts`): core created eagerly at
+   repository creation when the flag is on; decrypt/encrypt/inject,
+   group ops and SKDM delegate inside the same store transactions,
+   LID-resolved like `signalStorage` (sender keys keyed unresolved,
+   as the TS store); mutation batches committed through the
+   SignalKeyStore before resolving; a pkmsg imports the exact
+   pre-key it references (native `op_import` learned an additive
+   `preKeys` field for this; bootstrap keeps `preKeys: []`).
+   Not wired, with reasons in the code: validateSession /
+   getSessionInfo / hasSenderKey (read-only store checks),
+   lidMapping (TS store + USync fallback), deleteSession /
+   migrateSession bodies (TS surgery; core reset afterwards).
+
+### Findings inside the phase (all fixed in-phase)
+
+- **SIGILL episode.** After the Module 1+2 wiring, the compression
+  inflate path crashed with SIGILL in jest, plain Node, raw native
+  calls, and the previously-green Phase 9 harness. Ruled out: stale
+  artifacts / CPU drift (clean rebuild on the same host), flate2
+  itself (isolated probe crate passed), codecutil logic. Under gdb
+  the repro passed and never recurred (16/16 loop runs, harness
+  55/55). Most plausible mechanism, not definitively proven: `cp`
+  replacing `native/index.node` while earlier processes had it
+  mapped / overlapping background rebuilds relinking mid-run.
+  **Operational rule: never copy/relink index.node while test
+  processes run; let native/build.sh finish sequentially before
+  testing.** A temporary diagnostic probe module in codecutil.rs
+  was removed again and the harness re-verified 55/55 after a clean
+  rebuild.
+- **Counter-lease defect (the phase's real bug).** The flags-on
+  load smoke failed with `SIGNAL_BAD_RECORD: legacy session …
+  has too many skipped message keys`. Root cause, isolated through
+  bridge-level and repository-level repros: wacore's chains derive
+  message keys in leases of 64 and the legacy projection exports
+  the chain key at the lease boundary (fresh sender chain exports
+  counter 63). The Module 7 discipline "re-import the store record
+  before every op" discarded the unconsumed lease each time, so
+  every message landed ~64 counters later and the receiving side
+  accumulated ~63 skipped keys per message; at ~33 in-order
+  messages the record passed wacore's own 2,000-key import cap.
+  Fix (commit a0d0b9c): the store is still read before every op,
+  but a session/sender-key record is re-imported only when its
+  fingerprint changed since the last import/commit — precisely
+  when an outside writer touched it. Regression test: 150 in-order
+  messages each way; standalone 300-message repro shows receiving
+  counters advancing 0,1,2,… with zero skipped keys.
+- **Harness corrections.** `bench/load-harness.mjs` passed
+  HYBRID_ENV to both arms — harmless before wiring, contaminating
+  after; TS children now get all flags explicitly '0'.
+  `native/codec-routing.test.mjs` assumed the lib encoder was pure
+  TS; its assertions were restructured for the wired tree (and
+  document that one bridge-wrapper call counts 2 native fallbacks
+  on injected failure, because its TS fallback is the wired
+  encoder; production calls the wired encoder directly).
+
+### Documented divergences (also in ROLLOUT.md)
+
+- Media: a MAC-only file with a valid MAC raises the intended
+  'Media file is empty' Boom on the hybrid path; TS leaks a raw
+  OpenSSL error string there.
+- Signal: a pkmsg whose decrypt fails after an identity change
+  commits nothing on the hybrid path (TS has already saved the
+  identity); the next op re-imports from the store, so the core
+  self-heals one operation later.
+- Compression: Rust gzip is single-member; Node gunzip also accepts
+  multi-member bodies.
+- Noise: the pre-existing R-2 inbound cap (1 frame + 64 KiB,
+  `NOISE_FRAME_TOO_LARGE`) applies on the wired path.
+- Proto: deliberately NOT wired; thresholds remain unreachable.
+
+### Verification (fresh, phase gate)
+
+- Full jest, all flags OFF: **534/534, 37/37 suites** (505 stock +
+  29 wiring tests). Full jest, all flags ON: **534/534, 37/37**.
+- Every native harness: smoke, codec-parity 243/243, codec-routing
+  (after the wiring-era correction above), noise-interop,
+  proto-parity 620/620, proto-routing, signal-interop 19/19 (flag
+  on), signal-state 4/4 (flag unset, per its contract), media-parity
+  10 groups, history-parity 26/26, appstate-parity 91/91,
+  appstate-encode-parity 77/77, compression-parity 55/55.
+- `npm run build` exit 0. Lint: 11 errors total, all pre-existing
+  (bridge max-depth from R-6 + 10 in untouched files) — Fase 10
+  added zero; the earlier "10-error baseline" note was superseded
+  by a measured worktree baseline of 22 at 7ff4d7b, of which the
+  autofix on Fase-10-touched files also cleared 11.
+- Load harness flags-on smoke (`--runs 1 --only accounts,lag`):
+  both arms complete through the wired paths; hybrid lag p99
+  39 ms in that run (Fase 9 range 28–45 ms) — the <20 ms gate
+  remains NOT met and ROLLOUT.md says so.
+- ROLLOUT.md (repo root) documents every flag, its default, the
+  evidence for/against (including proto stays TS, codec decode
+  stays TS, media parity-not-a-win, deflate gap, app-state encode
+  economics, hybrid idle RSS +13–18%), and the rollback procedure
+  (flag off + restart; no state migration — the TS store remained
+  the source of truth on every path, verified by the wiring tests
+  continuing conversations across repository instances and across
+  TS/hybrid peers).
+
+Commits: 38d9b32 (codec+compression), 0b0a595 (noise), f989654
+(history), 6ab642c (media), 5f4a572 (app-state), 2cbd854 (signal),
+20f446e (helper extraction + lint autofix), a0d0b9c (counter-lease
+fix), 8577765 (harness corrections), plus this record + ROLLOUT.md.
+
+## Not done / next
+
+- No push performed (main agent reviews and pushes via GitHub API).
+- Fase 10 is complete: all seven modules wired behind their flags
+  with equivalence proven, the counter-lease defect found by the
+  phase's own load smoke fixed with a regression test, and the
+  rollout/rollback documentation delivered. Nothing else
+  outstanding.

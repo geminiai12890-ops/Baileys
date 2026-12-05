@@ -1,0 +1,260 @@
+# Hybrid Rollout Guide (Fase 10)
+
+How to turn the Rust hybrid modules on in production, what each flag
+buys (and what it does not), and how to roll back.
+
+## Ground rules
+
+- Every hybrid path is behind an environment flag
+  `BAILEYS_HYBRID_<MODULE>=1`. **All flags default to OFF**, and with
+  all flags off the library is byte-for-byte and test-for-test stock
+  Baileys 7.0.2 (verified: full jest suite passes with flags off and
+  with flags on; see IMPLEMENTATION_LOG.md, Fase 10).
+- A flag only takes effect when the native addon (`native/index.node`)
+  is present and loadable. If it is missing, every flag silently
+  resolves to the TS path — the same code stock 7.0.2 runs.
+- Flags are read when a socket / repository / core is created. Toggling
+  a flag is a config change plus a process restart (or a reconnect that
+  recreates the socket); there is no hot-switching mid-connection, by
+  design: for Signal especially, the fallback decision is made once at
+  core creation and never revisited mid-conversation.
+- **No state migration exists or is needed.** The TS `SignalKeyStore`
+  remained the source of truth on every path: hybrid cores hold
+  in-memory working state only, and every mutation leaves as a batch
+  in the stock store shapes (legacy v1 session JSON, sender-key
+  structures, identity buffers, pre-key deletions as `null`). A stock
+  build reads everything a hybrid build wrote, and vice versa.
+
+## Rollback procedure
+
+1. Unset the flag (or set it to anything other than `1`) for the
+   module you want to disable.
+2. Restart the process (or recreate the affected sockets).
+3. Done. No data conversion, no store cleanup, no downgrade step:
+   persisted state is in stock formats because the TS store was never
+   bypassed.
+
+Rollback can be per module and per account group (run separate
+processes/shards with different flag sets) — the design's rollout unit
+is "per module, per account group", with metrics watched between
+steps.
+
+## Per-flag reference
+
+### `BAILEYS_HYBRID_CODEC=1` — WABinary stanza codec (R-1)
+
+- **Switches:** `encodeBinaryNode` (default options only) routes
+  through the Rust encoder when the estimated flat size is at least
+  `BAILEYS_HYBRID_CODEC_MIN_BYTES` (default 512). Decode stays on TS:
+  `BAILEYS_HYBRID_CODEC_DECODE_MIN_BYTES` defaults to unreachable,
+  per the R-1 ruling (Rust decode measured no win once bridge
+  crossing costs are counted).
+- **Evidence for:** fan-out 64 encode 3.74× the TS encoder after the
+  into-buffer retrofit; 16 KiB payloads 17.7×. Byte parity 243/243.
+- **Evidence against:** payloads under ~512 flat bytes lose to TS
+  (bridge crossing dominates) — that is exactly what the threshold
+  excludes.
+- **Recommendation:** safe to enable; gains concentrate in fan-out /
+  group sends.
+
+### `BAILEYS_HYBRID_COMPRESSION=1` — zlib/gzip streams (R-8)
+
+- **Switches:** `decompressingIfRequired` (WABinary), the history
+  download inflater, and link-preview `gzip`/`deflate` response
+  decoding. Brotli (`br`) stays on Node — the Rust side deliberately
+  offers no raw-DEFLATE/brotli path.
+- **Evidence for:** inflate beats Node's async zlib at every measured
+  size and reaches 0.40–0.96× of Node's *blocking* sync zlib without
+  blocking: in the event-loop probe, a 16 MiB inflate cost 23 ms of
+  drift on the sync path vs 1 ms through the bridge. Parity 55/55.
+- **Evidence against:** deflate (compression) is 0.51–0.69× of Node —
+  miniz_oxide vs C zlib. There is no production deflate caller in the
+  codebase, so this is currently theoretical. One nuance: the Rust
+  gzip decoder is single-member; Node's gunzip also accepts
+  multi-member gzip bodies. Multi-member responses are rare, but if a
+  link-preview target serves them, that decode errors on the hybrid
+  path instead of succeeding.
+- **Recommendation:** enable for inflate-heavy workloads (history
+  downloads); the SSRF guards in link-preview are untouched (§11).
+
+### `BAILEYS_HYBRID_NOISE=1` — Noise handshake + framing (R-2)
+
+- **Switches:** the socket's noise handler, selected at socket
+  creation. Certificate verification is the 7.0.2 behaviour reproduced
+  exactly: full chain against the WhatsApp root (`WA_CERT_DETAILS`),
+  `noiseCertificateRoot` override honoured, identical Boom error
+  strings (§11).
+- **Evidence for:** handshake ~50–70× faster than the TS handler;
+  TS↔Rust interop byte-identical (handshake, transport both
+  directions, frames split at every byte position, foreign root
+  rejected with the same message).
+- **Evidence against / divergence:** the Rust side caps the inbound
+  buffer at one maximum frame + 64 KiB and fails with
+  `NOISE_FRAME_TOO_LARGE`; TS has no such cap. This is a deliberate
+  hardening divergence from the design requirements, not a bug.
+- **Recommendation:** enable; watch for `NOISE_FRAME_TOO_LARGE` in
+  logs during the first days (would indicate a peer sending frames
+  beyond the WhatsApp maximum).
+
+### `BAILEYS_HYBRID_HISTORY=1` — history sync processing (R-6)
+
+- **Switches:** `downloadAndProcessHistorySyncNotification` feeds the
+  (inline or downloaded) blob to the Rust streaming processor and
+  returns its bounded batches into the same `messaging-history.set`
+  flow. `HISTORY_*` verdicts reject the promise exactly where the TS
+  path throws on a corrupt blob; the socket does not crash.
+- **Evidence for:** at the 80k-message fixture, peak RSS during sync
+  dropped ~23% (sync-attributable delta) and worst event-loop drift
+  fell ~3.4× (≈490–510 ms → ≈140–150 ms). Parity 26/26, including
+  zip-bomb caps and backpressure verdicts.
+- **Evidence against:** total wall time is parity, not faster, at
+  that fixture size; the predicted −60–80% sync memory did **not**
+  materialise because the output objects the consumer requires
+  dominate. **The <20 ms p99 event-loop gate is not met** (see the
+  load-test note below) — do not enable this expecting that number.
+- **Recommendation:** enable for sync-heavy accounts; the win is
+  memory headroom and drift reduction, not latency.
+
+### `BAILEYS_HYBRID_MEDIA=1` — media crypto (R-5)
+
+- **Switches:** `getMediaKeys`, the `encryptedStream` encryptor, and
+  full-download decryption (range downloads stay on TS). The MAC is
+  verified in Rust as a distinct, non-skippable step; plaintext
+  emitted by a streaming decrypt is **untrusted until `finish()`
+  succeeds**, exactly mirroring the TS MAC check point (§11).
+- **Evidence for:** byte-identical ciphertext for all 19 media types;
+  flat streaming memory (256 MB stream at flat RSS proven); the win
+  is event-loop relief, not throughput.
+- **Evidence against:** raw throughput is parity with Node/OpenSSL
+  (≈0.72–0.99×), not ahead. One documented micro-divergence: a
+  MAC-only file with a *valid* MAC raises the library's intended
+  `Media file is empty` Boom on the hybrid path, where TS leaks a raw
+  OpenSSL error string.
+- **Recommendation:** enable when the event loop is the bottleneck;
+  do not expect CPU savings.
+
+### `BAILEYS_HYBRID_APPSTATE=1` — app-state sync (R-7)
+
+- **Switches:** `decodePatches`, `decodeSyncdSnapshot` and
+  `encodeSyncdPatch` in chat-utils route through the Rust engine.
+  Structured statuses map onto the existing TS control flow exactly:
+  patch-MAC failure skips the patch, index-MAC failure keeps partial
+  mutations, snapshot-MAC failure returns partial state with the same
+  warning, missing keys throw the same `isMissingKey` Booms, and
+  `resyncRequired` drives the same collection parking / resync
+  signalling.
+- **Evidence for:** parity 91/91 on decode paths, 77/77 on encode,
+  including every MAC-failure branch.
+- **Evidence against:** chained *encode* throughput is worse than TS
+  at 500+ patches (0.14–0.22×): the engine is stateless, so the whole
+  LTHash state crosses the bridge per patch. Decode paths do not pay
+  this.
+- **Recommendation:** enable for accounts with heavy app-state
+  *syncing* (decode); if your workload is dominated by large chained
+  patch encodes, measure before enabling.
+
+### `BAILEYS_HYBRID_SIGNAL=1` — Signal sessions + sender keys (R-4)
+
+- **Switches:** at repository creation (socket init) a Rust core is
+  created; `decryptMessage`, `encryptMessage`, `injectE2ESession`,
+  group encrypt/decrypt, SKDM create/process delegate to it. Every op
+  runs inside the same store transaction as the TS op, re-imports the
+  current store state, and commits its mutation batch through the
+  `SignalKeyStore` **before resolving** (persist-before-resolve, B3).
+  A `pkmsg` imports the exact pre-key it references from the store on
+  demand, so replenished pre-keys work. Identity changes are handled
+  inside the core (session wipe + `identityChanged`); the TS log line
+  is reproduced.
+- **Not wired, deliberately:** `validateSession`, `getSessionInfo`,
+  `hasSenderKey` (read-only store checks — the store is current by
+  the commit discipline), `lidMapping` (the TS `LIDMappingStore` owns
+  `lid-mapping` persistence and the USync fallback), and the bodies
+  of `deleteSession`/`migrateSession` (TS bulk store surgery; the
+  hybrid core is reset afterwards so no stale copy can resurrect
+  state).
+- **Evidence for:** TS↔Rust interop harness 19/19 (1:1 both
+  directions, groups, identity rotation, pre-key consumption);
+  Fase 10 wiring tests run full conversations between a TS peer and a
+  hybrid peer over a real multi-file store, including a fresh
+  repository continuing a conversation from committed batches alone.
+- **Evidence against / caveats:** benchmark ratios for this module
+  measure per-op file persistence vs batching, not raw crypto speed —
+  do not quote them as crypto benchmarks. **Counter lease:** wacore's
+  chains derive message keys in leases of 64, and the legacy
+  projection exports the chain key at the lease boundary (a freshly
+  used sender chain exports counter 63, not 0). That representation
+  is faithful for a peer or a fresh importer, but it means a record
+  must not be re-imported after every operation: each re-import
+  discards the unconsumed lease and the next message lands ~64
+  counters later, piling up skipped keys until the record exceeds
+  the 2,000 skipped-key import cap (this broke in-order
+  conversations at ~33 messages during Fase 10 testing, and is
+  fixed: the wiring re-imports a record only when its store
+  fingerprint changed, i.e. when an outside writer touched it).
+  A process restart has the same one-lease cost as any re-import —
+  the first message afterwards skips ahead, which stock libsignal
+  peers absorb as ordinary skipped keys. One documented divergence:
+  if a `pkmsg` decrypt *fails* after an identity change, the hybrid
+  path commits nothing, where TS has already saved the new identity
+  and cleared the session; the next operation re-imports from the
+  store, so the core self-heals, but the store converges one
+  operation later than on the TS path. Session export is wacore's
+  operational projection of the legacy v1 record, not a byte-exact
+  copy — conversations continue in both implementations, but do not
+  diff stored records byte-for-byte across paths.
+- **Recommendation:** this is the riskiest flag. Enable per account
+  group, watch decrypt-failure rates, and keep the rollback (flag
+  off) rehearsed.
+
+### `BAILEYS_HYBRID_PROTO` — WAProto protobuf codec (R-3)
+
+- **Stays OFF.** Thresholds (`BAILEYS_HYBRID_PROTO_MIN_BYTES`,
+  `BAILEYS_HYBRID_PROTO_DECODE_MIN_BYTES`) default to unreachable, so
+  protobuf traffic stays on protobufjs even if the flag is set. The
+  Rust codec measured 0.004–0.27× of protobufjs across the bridge at
+  every size; it ships as parity-proven infrastructure (620/620) for
+  future combined operations, not as a rollout candidate. The wiring
+  in Fase 10 deliberately did not connect any production path to it.
+
+## Load-test summary (Fase 9 harness, synthetic)
+
+Measured with `bench/load-harness.mjs` (no live accounts). Note on
+what the harness exercises after Fase 10: the hybrid arm's per-account
+Signal cores are still created bridge-direct (that is the harness's
+own account factory), but every lib/ path it calls — stanza codec,
+repository parties on the TS side, history, media — now routes
+through the production wiring, and the TS arm runs with all flags
+explicitly off. A Fase 10 flags-on smoke of the accounts+lag
+scenarios completes on both arms with the wired code paths active
+(hybrid lag p99 39 ms in that run, inside the Fase 9 range below):
+
+- 50 accounts under load: settled RSS per account **−82…−85%** vs TS
+  (the ≥30% gate is met on synthetic evidence); at 1 account only
+  −16%.
+- **Idle cost:** at 50 idle accounts the hybrid build uses
+  **+13…+18% more** RSS per account (one native core per account is
+  not free). The idle gate was **not** met — size shards accordingly.
+- Event-loop lag under burst: TS p99 211–291 ms; hybrid p99
+  **28–45 ms**. Better, but the design's **<20 ms p99 gate is NOT
+  met**; the residual is GC over consumer-required output objects
+  plus cold-JIT decode on the TS side of the boundary. Rollout
+  material must not claim <20 ms.
+- 10,000-receive slope test: heap growth flat on both paths
+  (+0.11 MB hybrid / +0.12 MB TS). The harness does not exercise the
+  socket-layer caches behind issue #2090, so it neither exonerates
+  nor condemns them.
+
+## Operational notes
+
+- Build the addon with `native/build.sh`; it compiles with
+  `target-cpu=native` (the §10.5 hardware-crypto gate — a generic
+  build silently falls back to software AES/SHA and loses the media
+  and noise numbers above).
+- Never replace `native/index.node` while test or production
+  processes have it mapped, and let `native/build.sh` finish before
+  starting tests: during Fase 10 an overlapping rebuild/copy
+  corrupted mapped pages and produced SIGILL crashes that vanished
+  once builds and test runs were strictly sequential.
+- Routing statistics for every module are exposed from
+  `src/Hybrid/bridge.ts` (`get*RoutingStats`) — use them to confirm a
+  flag is actually taking the Rust path after enabling it.
