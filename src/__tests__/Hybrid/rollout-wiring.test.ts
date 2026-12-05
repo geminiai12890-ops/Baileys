@@ -1021,6 +1021,34 @@ describe('Fase 10 wiring: signal repository', () => {
 		}
 	})
 
+	it('sustains a long in-order conversation without skipped-key blowup', async () => {
+		// Regression (Fase 10 load-test finding): wacore's chains carry
+		// a 64-key counter lease and the legacy projection exports the
+		// chain key at the lease boundary, so re-importing the store
+		// record before every op burned ~63 skipped keys per message
+		// and the record hit the 2,000 skipped-key import cap after
+		// ~33 messages. The wiring now re-imports only when the store
+		// record's fingerprint changed. 150 messages each way would
+		// have failed long before finishing under the old discipline.
+		const alice = await makePeer(ALICE_JID, false)
+		const bob = await makePeer(BOB_JID, true)
+		try {
+			await bob.repo.injectE2ESession({ jid: ALICE_JID, session: alice.bundle })
+			await alice.repo.injectE2ESession({ jid: BOB_JID, session: bob.bundle })
+			for (let i = 0; i < 150; i++) {
+				const a2b = await alice.repo.encryptMessage({ jid: BOB_JID, data: text(`a2b ${i}`) })
+				const ptB = await bob.repo.decryptMessage({ jid: ALICE_JID, type: a2b.type, ciphertext: a2b.ciphertext })
+				expect(ptB.toString()).toBe(`a2b ${i}`)
+				const b2a = await bob.repo.encryptMessage({ jid: ALICE_JID, data: text(`b2a ${i}`) })
+				const ptA = await alice.repo.decryptMessage({ jid: BOB_JID, type: b2a.type, ciphertext: b2a.ciphertext })
+				expect(ptA.toString()).toBe(`b2a ${i}`)
+			}
+		} finally {
+			cleanup(alice)
+			cleanup(bob)
+		}
+	})
+
 	it('survives a peer identity change on the hybrid decrypt path', async () => {
 		const bob = await makePeer(BOB_JID, true)
 		const carol = await makePeer(CAROL_JID, false)

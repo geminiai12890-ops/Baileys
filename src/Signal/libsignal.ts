@@ -504,10 +504,30 @@ export function makeLibSignalRepository(
 		let hybridCore: HybridSignalCore | null = hybridCoreAtCreation
 		let hybridBootstrapped = false
 
+		// Re-import gating (Fase 10 load-test finding): wacore's chains
+		// carry a 64-key counter lease, and the legacy projection
+		// exports the chain key at the lease boundary. A record that is
+		// exported and re-imported with no message in between therefore
+		// still advances the peer-visible counter by the remaining
+		// lease on the next message, piling up skipped keys on the
+		// receiving side until the record passes the 2,000 skipped-key
+		// cap and the legacy importer rejects it (~33 in-order
+		// messages). So the store is still READ before every op, but a
+		// record is only re-imported when its fingerprint changed
+		// since the last import/commit — i.e. exactly when a writer
+		// outside this core (the TS path, another repository instance)
+		// touched it. Unchanged means the core's live state, lease
+		// included, already equals the store content.
+		const hybridSessionFingerprints = new Map<string, string>()
+		const hybridSenderKeyFingerprints = new Map<string, string>()
+		const fingerprintOf = (value: unknown) => JSON.stringify(value, BufferJSON.replacer) as string
+
 		const resetHybridCore = () => {
 			hybridCore?.destroy()
 			hybridCore = null
 			hybridBootstrapped = false
+			hybridSessionFingerprints.clear()
+			hybridSenderKeyFingerprints.clear()
 		}
 
 		const ensureHybridCore = (): HybridSignalCore => {
@@ -560,11 +580,16 @@ export function makeLibSignalRepository(
 		const importAddressState = async (core: HybridSignalCore, resolvedAddr: string) => {
 			const { [resolvedAddr]: session } = await auth.keys.get('session', [resolvedAddr])
 			const { [resolvedAddr]: identity } = await auth.keys.get('identity-key', [resolvedAddr])
-			if (session || identity) {
+			const sessionFingerprint = session ? fingerprintOf(session) : undefined
+			const sessionChanged = sessionFingerprint !== hybridSessionFingerprints.get(resolvedAddr)
+			if ((session && sessionChanged) || identity) {
 				core.importState({
-					...(session ? { sessions: { [resolvedAddr]: session } } : {}),
+					...(session && sessionChanged ? { sessions: { [resolvedAddr]: session } } : {}),
 					...(identity ? { identities: { [resolvedAddr]: Buffer.from(identity) } } : {})
 				})
+				if (session && sessionChanged) {
+					hybridSessionFingerprints.set(resolvedAddr, sessionFingerprint!)
+				}
 			}
 
 			return { hadIdentity: !!identity }
@@ -574,7 +599,11 @@ export function makeLibSignalRepository(
 			const { [senderNameStr]: stored } = await auth.keys.get('sender-key', [senderNameStr])
 			if (stored) {
 				const structures = JSON.parse(Buffer.from(stored).toString('utf-8'), BufferJSON.reviver)
-				core.importState({ senderKeys: { [senderNameStr]: structures } })
+				const structuresFingerprint = fingerprintOf(structures)
+				if (structuresFingerprint !== hybridSenderKeyFingerprints.get(senderNameStr)) {
+					core.importState({ senderKeys: { [senderNameStr]: structures } })
+					hybridSenderKeyFingerprints.set(senderNameStr, structuresFingerprint)
+				}
 			}
 		}
 
@@ -636,6 +665,26 @@ export function makeLibSignalRepository(
 
 			if (Object.keys(update).length > 0) {
 				await auth.keys.set(update as Parameters<SignalKeyStoreWithTransaction['set']>[0])
+			}
+
+			// The committed records are now the store content for this
+			// core: fingerprint them so the next op skips the
+			// (lease-destructive) re-import unless an outside writer
+			// changes them first.
+			for (const [name, record] of Object.entries(mutations.sessions)) {
+				if (record === null || record === undefined) {
+					hybridSessionFingerprints.delete(name)
+				} else {
+					hybridSessionFingerprints.set(name, fingerprintOf(record))
+				}
+			}
+
+			for (const [name, structures] of Object.entries(mutations.senderKeys)) {
+				if (structures === null || structures === undefined) {
+					hybridSenderKeyFingerprints.delete(name)
+				} else {
+					hybridSenderKeyFingerprints.set(name, fingerprintOf(structures))
+				}
 			}
 
 			core.ackMutations()
