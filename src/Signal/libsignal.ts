@@ -3,9 +3,16 @@ import * as libsignal from 'libsignal'
 // @ts-ignore
 import { PreKeyWhisperMessage } from 'libsignal/src/protobufs'
 import { LRUCache } from 'lru-cache'
+import {
+	createSignalHybridCore,
+	isHybridEnabled,
+	type HybridSignalCore,
+	type SignalAddressInput
+} from '../Hybrid/bridge'
 import type { LIDMapping, SignalAuthState, SignalKeyStoreWithTransaction } from '../Types'
 import type { SignalRepositoryWithLIDStore } from '../Types/Signal'
 import { generateSignalPubKey } from '../Utils'
+import { BufferJSON } from '../Utils/generics'
 import type { ILogger } from '../Utils/logger'
 import {
 	isHostedLidUser,
@@ -85,7 +92,29 @@ export function makeLibSignalRepository(
 	pnToLIDFunc?: (jids: string[]) => Promise<LIDMapping[] | undefined>
 ): SignalRepositoryWithLIDStore {
 	const lidMapping = new LIDMappingStore(auth.keys as SignalKeyStoreWithTransaction, logger, pnToLIDFunc)
-	const storage = signalStorage(auth, lidMapping)
+
+	// Shared function to resolve PN signal address to LID if mapping exists
+	const resolveLIDSignalAddress = async (id: string): Promise<string> => {
+		if (id.includes('.')) {
+			const [deviceId, device] = id.split('.')
+			const [user, domainType_] = deviceId!.split('_')
+			const domainType = parseInt(domainType_ || '0')
+
+			if (domainType === WAJIDDomains.LID || domainType === WAJIDDomains.HOSTED_LID) return id
+
+			const pnJid = `${user!}${device !== '0' ? `:${device}` : ''}@${domainType === WAJIDDomains.HOSTED ? 'hosted' : 's.whatsapp.net'}`
+
+			const lidForPN = await lidMapping.getLIDForPN(pnJid)
+			if (lidForPN) {
+				const lidAddr = jidToSignalProtocolAddress(lidForPN)
+				return lidAddr.toString()
+			}
+		}
+
+		return id
+	}
+
+	const storage = signalStorage(auth, resolveLIDSignalAddress)
 
 	const parsedKeys = auth.keys as SignalKeyStoreWithTransaction
 	const migratedSessionCache = new LRUCache<string, true>({
@@ -442,6 +471,342 @@ export function makeLibSignalRepository(
 		}
 	}
 
+	// ---------------------------------------------------------------------
+	// Fase 10 wiring (R-4): hybrid signal core.
+	//
+	// The fallback decision is made HERE, once, at repository creation
+	// (which happens at socket init): with BAILEYS_HYBRID_SIGNAL=1 and
+	// the native addon available, the session/sender-key operations
+	// below delegate to a per-repository Rust core; otherwise the
+	// repository above is used untouched. The decision never changes
+	// mid-conversation.
+	//
+	// State discipline (B3 + §12): the TS store stays the source of
+	// truth. Every hybrid operation runs inside the same store
+	// transaction the TS operation uses, re-imports the address's (or
+	// sender key's) current store state into the core, runs, and
+	// commits the core's mutation batch through the store BEFORE the
+	// operation resolves (persist-before-resolve). Because every op
+	// starts from the store and commits before resolving, the core
+	// never holds state the store lacks at an operation boundary.
+	//
+	// Deliberately NOT wired (store-read or store-owned paths whose
+	// semantics live in TS): validateSession, getSessionInfo and
+	// hasSenderKey (read-only store checks — the store is current by
+	// the commit discipline), lidMapping (the TS LIDMappingStore owns
+	// 'lid-mapping' persistence and the USync fallback contract),
+	// deleteSession and migrateSession (bulk store surgery in TS; the
+	// hybrid core is reset after either changes the store so no stale
+	// in-core copy can resurrect moved/deleted state).
+	// ---------------------------------------------------------------------
+	const hybridCoreAtCreation = isHybridEnabled('signal') ? createSignalHybridCore() : null
+	if (hybridCoreAtCreation) {
+		let hybridCore: HybridSignalCore | null = hybridCoreAtCreation
+		let hybridBootstrapped = false
+
+		const resetHybridCore = () => {
+			hybridCore?.destroy()
+			hybridCore = null
+			hybridBootstrapped = false
+		}
+
+		const ensureHybridCore = (): HybridSignalCore => {
+			if (!hybridCore) {
+				// only reachable after a deleteSession/migrateSession reset
+				hybridCore = createSignalHybridCore()
+				if (!hybridCore) {
+					throw new Error(
+						'hybrid signal core unavailable although BAILEYS_HYBRID_SIGNAL=1 was set at repository creation'
+					)
+				}
+			}
+
+			if (!hybridBootstrapped) {
+				const { signedIdentityKey, signedPreKey, registrationId } = auth.creds
+				hybridCore.bootstrap({
+					identityKeyPair: {
+						publicKey: Buffer.from(generateSignalPubKey(signedIdentityKey.public)),
+						privateKey: Buffer.from(signedIdentityKey.private)
+					},
+					registrationId,
+					signedPreKey: {
+						keyId: signedPreKey.keyId,
+						keyPair: {
+							publicKey: Buffer.from(generateSignalPubKey(signedPreKey.keyPair.public)),
+							privateKey: Buffer.from(signedPreKey.keyPair.private)
+						},
+						signature: Buffer.from(signedPreKey.signature)
+					},
+					// One-time pre-keys are NOT enumerated here: the set
+					// of live ids is not bounded by nextPreKeyId in a way
+					// a bulk read can cheaply walk on a long-lived
+					// account. Instead, a pkmsg imports the exact
+					// pre-key it references, on demand (see
+					// importReferencedPreKey) — including pre-keys
+					// replenished after this bootstrap.
+					preKeys: []
+				})
+				hybridBootstrapped = true
+			}
+
+			return hybridCore
+		}
+
+		const parseAddr = (addrStr: string): SignalAddressInput => {
+			const idx = addrStr.lastIndexOf('.')
+			return { name: addrStr.slice(0, idx), device: Number(addrStr.slice(idx + 1)) }
+		}
+
+		const importAddressState = async (core: HybridSignalCore, resolvedAddr: string) => {
+			const { [resolvedAddr]: session } = await auth.keys.get('session', [resolvedAddr])
+			const { [resolvedAddr]: identity } = await auth.keys.get('identity-key', [resolvedAddr])
+			if (session || identity) {
+				core.importState({
+					...(session ? { sessions: { [resolvedAddr]: session } } : {}),
+					...(identity ? { identities: { [resolvedAddr]: Buffer.from(identity) } } : {})
+				})
+			}
+
+			return { hadIdentity: !!identity }
+		}
+
+		const importSenderKeyState = async (core: HybridSignalCore, senderNameStr: string) => {
+			const { [senderNameStr]: stored } = await auth.keys.get('sender-key', [senderNameStr])
+			if (stored) {
+				const structures = JSON.parse(Buffer.from(stored).toString('utf-8'), BufferJSON.reviver)
+				core.importState({ senderKeys: { [senderNameStr]: structures } })
+			}
+		}
+
+		const importReferencedPreKey = async (core: HybridSignalCore, ciphertext: Uint8Array) => {
+			let preKeyId: number | undefined
+			try {
+				if (ciphertext.length >= 2 && (ciphertext[0]! & 0xf) === 3) {
+					preKeyId = PreKeyWhisperMessage.decode(ciphertext.slice(1)).preKeyId
+				}
+			} catch {
+				// unparsable — the core decrypt surfaces the failure
+			}
+
+			if (preKeyId === undefined || preKeyId === null) {
+				return
+			}
+
+			const { [preKeyId]: key } = await auth.keys.get('pre-key', [preKeyId.toString()])
+			if (key) {
+				core.importState({
+					preKeys: [
+						{
+							keyId: preKeyId,
+							keyPair: { publicKey: Buffer.from(key.public), privateKey: Buffer.from(key.private) }
+						}
+					]
+				})
+			}
+		}
+
+		const commitHybridMutations = async (core: HybridSignalCore) => {
+			const mutations = core.exportMutations()
+			const update: {
+				session?: { [key: string]: unknown }
+				'sender-key'?: { [key: string]: Buffer | null }
+				'identity-key'?: { [key: string]: Buffer | null }
+				'pre-key'?: { [key: string]: null }
+			} = {}
+			if (Object.keys(mutations.sessions).length > 0) {
+				update.session = mutations.sessions
+			}
+
+			if (Object.keys(mutations.senderKeys).length > 0) {
+				update['sender-key'] = Object.fromEntries(
+					Object.entries(mutations.senderKeys).map(([name, structures]) => [
+						name,
+						structures === null ? null : Buffer.from(JSON.stringify(structures), 'utf-8')
+					])
+				)
+			}
+
+			if (Object.keys(mutations.identities).length > 0) {
+				update['identity-key'] = mutations.identities
+			}
+
+			if (Object.keys(mutations.preKeys).length > 0) {
+				update['pre-key'] = mutations.preKeys
+			}
+
+			if (Object.keys(update).length > 0) {
+				await auth.keys.set(update as Parameters<SignalKeyStoreWithTransaction['set']>[0])
+			}
+
+			core.ackMutations()
+		}
+
+		repository.decryptMessage = async ({ jid, type, ciphertext }) => {
+			const addr = jidToSignalProtocolAddress(jid)
+			return parsedKeys.transaction(async () => {
+				const core = ensureHybridCore()
+				const resolved = await resolveLIDSignalAddress(addr.toString())
+				const { hadIdentity } = await importAddressState(core, resolved)
+				if (type === 'pkmsg') {
+					await importReferencedPreKey(core, ciphertext)
+				}
+
+				// Identity handling lives in the core on this path (the
+				// R-4 contract): a changed identity wipes the in-core
+				// session before decryption and the new identity leaves
+				// in the committed mutation batch. The TS path's
+				// pre-save is not duplicated — the one divergence is a
+				// pkmsg whose decrypt FAILS after an identity change:
+				// TS has already saved the identity and cleared the
+				// session in the store, the hybrid path commits
+				// nothing (the next op re-imports from the store, so
+				// the core self-heals).
+				const result = core.decrypt(parseAddr(resolved), type, Buffer.from(ciphertext))
+				await commitHybridMutations(core)
+				if (type === 'pkmsg' && (result.identityChanged || !hadIdentity)) {
+					logger.info(
+						{ jid, addr: resolved },
+						'identity key changed or new contact, session will be re-established'
+					)
+				}
+
+				return result.plaintext
+			}, jid)
+		}
+
+		repository.encryptMessage = async ({ jid, data }) => {
+			const addr = jidToSignalProtocolAddress(jid)
+			return parsedKeys.transaction(async () => {
+				const core = ensureHybridCore()
+				const resolved = await resolveLIDSignalAddress(addr.toString())
+				await importAddressState(core, resolved)
+				const result = core.encrypt(parseAddr(resolved), Buffer.from(data))
+				await commitHybridMutations(core)
+				return result
+			}, jid)
+		}
+
+		repository.injectE2ESession = async ({ jid, session }) => {
+			logger.trace({ jid }, 'injecting E2EE session')
+			const addr = jidToSignalProtocolAddress(jid)
+			return parsedKeys.transaction(async () => {
+				const core = ensureHybridCore()
+				const resolved = await resolveLIDSignalAddress(addr.toString())
+				await importAddressState(core, resolved)
+				core.processBundle(parseAddr(resolved), {
+					registrationId: session.registrationId,
+					identityKey: Buffer.from(generateSignalPubKey(session.identityKey)),
+					signedPreKey: {
+						keyId: session.signedPreKey.keyId,
+						publicKey: Buffer.from(generateSignalPubKey(session.signedPreKey.publicKey)),
+						signature: Buffer.from(session.signedPreKey.signature)
+					},
+					...(session.preKey
+						? {
+								preKey: {
+									keyId: session.preKey.keyId,
+									publicKey: Buffer.from(session.preKey.publicKey)
+								}
+							}
+						: {})
+				})
+				await commitHybridMutations(core)
+			}, jid)
+		}
+
+		repository.decryptGroupMessage = async ({ group, authorJid, msg }) => {
+			const senderNameStr = jidToSignalSenderKeyName(group, authorJid).toString()
+			const author = parseAddr(jidToSignalProtocolAddress(authorJid).toString())
+			return parsedKeys.transaction(async () => {
+				const core = ensureHybridCore()
+				await importSenderKeyState(core, senderNameStr)
+				const plaintext = core.decryptGroup(group, author, Buffer.from(msg))
+				await commitHybridMutations(core)
+				return plaintext
+			}, group)
+		}
+
+		repository.processSenderKeyDistributionMessage = async ({ item, authorJid }) => {
+			if (!item.groupId) {
+				throw new Error('Group ID is required for sender key distribution message')
+			}
+
+			if (!SENDER_KEY_GROUP_ID.test(item.groupId)) {
+				throw new Error('Invalid group ID in sender key distribution message')
+			}
+
+			const groupId = item.groupId
+			const senderName = jidToSignalSenderKeyName(groupId, authorJid)
+			const senderNameStr = senderName.toString()
+			const author = parseAddr(jidToSignalProtocolAddress(authorJid).toString())
+			const { [senderNameStr]: senderKey } = await auth.keys.get('sender-key', [senderNameStr])
+			if (!senderKey) {
+				await storage.storeSenderKey(senderName, new SenderKeyRecord())
+			}
+
+			return parsedKeys.transaction(async () => {
+				const { [senderNameStr]: senderKey } = await auth.keys.get('sender-key', [senderNameStr])
+				if (!senderKey) {
+					await storage.storeSenderKey(senderName, new SenderKeyRecord())
+				}
+
+				const core = ensureHybridCore()
+				await importSenderKeyState(core, senderNameStr)
+				core.processSkdm(groupId, author, Buffer.from(item.axolotlSenderKeyDistributionMessage ?? new Uint8Array()))
+				await commitHybridMutations(core)
+			}, item.groupId)
+		}
+
+		repository.encryptGroupMessage = async ({ group, meId, data }) => {
+			const senderNameStr = jidToSignalSenderKeyName(group, meId).toString()
+			const author = parseAddr(jidToSignalProtocolAddress(meId).toString())
+			return parsedKeys.transaction(async () => {
+				const core = ensureHybridCore()
+				await importSenderKeyState(core, senderNameStr)
+				const senderKeyDistributionMessage = core.createSkdm(group, author)
+				const ciphertext = core.encryptGroup(group, author, Buffer.from(data))
+				await commitHybridMutations(core)
+				return { ciphertext, senderKeyDistributionMessage }
+			}, group)
+		}
+
+		repository.getSenderKeyDistributionMessage = async ({ group, meId }) => {
+			const senderNameStr = jidToSignalSenderKeyName(group, meId).toString()
+			const author = parseAddr(jidToSignalProtocolAddress(meId).toString())
+			return parsedKeys.transaction(async () => {
+				const core = ensureHybridCore()
+				await importSenderKeyState(core, senderNameStr)
+				const skdm = core.createSkdm(group, author)
+				await commitHybridMutations(core)
+				return skdm
+			}, group)
+		}
+
+		const tsDeleteSession = repository.deleteSession
+		repository.deleteSession = async jids => {
+			await tsDeleteSession(jids)
+			if (jids.length > 0) {
+				resetHybridCore()
+			}
+		}
+
+		const tsMigrateSession = repository.migrateSession
+		repository.migrateSession = async (fromJid, toJid) => {
+			const result = await tsMigrateSession(fromJid, toJid)
+			if (result.migrated > 0) {
+				resetHybridCore()
+			}
+
+			return result
+		}
+
+		const tsClose = repository.close
+		repository.close = () => {
+			resetHybridCore()
+			tsClose?.()
+		}
+	}
+
 	return repository
 }
 
@@ -471,33 +836,12 @@ const jidToSignalSenderKeyName = (group: string, user: string): SenderKeyName =>
 
 function signalStorage(
 	{ creds, keys }: SignalAuthState,
-	lidMapping: LIDMappingStore
+	resolveLIDSignalAddress: (id: string) => Promise<string>
 ): SenderKeyStore &
 	libsignal.SignalStorage & {
 		loadIdentityKey(id: string): Promise<Uint8Array | undefined>
 		saveIdentity(id: string, identityKey: Uint8Array): Promise<boolean>
 	} {
-	// Shared function to resolve PN signal address to LID if mapping exists
-	const resolveLIDSignalAddress = async (id: string): Promise<string> => {
-		if (id.includes('.')) {
-			const [deviceId, device] = id.split('.')
-			const [user, domainType_] = deviceId!.split('_')
-			const domainType = parseInt(domainType_ || '0')
-
-			if (domainType === WAJIDDomains.LID || domainType === WAJIDDomains.HOSTED_LID) return id
-
-			const pnJid = `${user!}${device !== '0' ? `:${device}` : ''}@${domainType === WAJIDDomains.HOSTED ? 'hosted' : 's.whatsapp.net'}`
-
-			const lidForPN = await lidMapping.getLIDForPN(pnJid)
-			if (lidForPN) {
-				const lidAddr = jidToSignalProtocolAddress(lidForPN)
-				return lidAddr.toString()
-			}
-		}
-
-		return id
-	}
-
 	return {
 		loadSession: async (id: string) => {
 			try {

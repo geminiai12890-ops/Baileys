@@ -1835,6 +1835,28 @@ export type SignalStateBatch = {
 	sessions?: { [address: string]: unknown }
 	senderKeys?: { [name: string]: unknown[] }
 	identities?: { [address: string]: Buffer }
+	/**
+	 * One-time pre-keys to add to the core (Fase 10): bootstrap seeds
+	 * the initial set; replenished pre-keys are imported on demand when
+	 * a pkmsg references one the core has not seen.
+	 */
+	preKeys?: { keyId: number; keyPair: SignalKeyPairInput }[]
+}
+
+export type SignalRoutingStats = {
+	coresCreated: number
+	ops: number
+	mutationCommits: number
+}
+
+const signalStats: SignalRoutingStats = { coresCreated: 0, ops: 0, mutationCommits: 0 }
+
+export const getSignalRoutingStats = (): SignalRoutingStats => ({ ...signalStats })
+
+export const resetSignalRoutingStats = (): void => {
+	signalStats.coresCreated = 0
+	signalStats.ops = 0
+	signalStats.mutationCommits = 0
 }
 
 /** Pending mutation batch in Baileys store formats (export direction). */
@@ -1938,8 +1960,10 @@ export const createSignalHybridCore = (): HybridSignalCore | null => {
 	}
 
 	const coreId = native.createCore()
+	signalStats.coresCreated++
 
 	const call = (op: string, header: object, data: Buffer): { header: Record<string, unknown>; data: Buffer } => {
+		signalStats.ops++
 		const headerBuf = Buffer.from(JSON.stringify(header), 'utf8')
 		let out = Buffer.allocUnsafe(Math.max(data.length + headerBuf.length + 4096, 8192))
 		let written = native.signalCallInto!(coreId, op, headerBuf, data, out)
@@ -1996,6 +2020,10 @@ export const createSignalHybridCore = (): HybridSignalCore | null => {
 				header.senderKeys = Object.fromEntries(
 					Object.entries(batch.senderKeys).map(([name, structures]) => [name, senderStructuresToJson(structures)])
 				)
+			}
+
+			if (batch.preKeys) {
+				header.preKeys = batch.preKeys.map(pk => ({ keyId: pk.keyId, keyPair: keyPairToJson(pk.keyPair) }))
 			}
 
 			call('import', header, Buffer.alloc(0))
@@ -2060,6 +2088,7 @@ export const createSignalHybridCore = (): HybridSignalCore | null => {
 		},
 		ackMutations: () => {
 			call('ack', {}, Buffer.alloc(0))
+			signalStats.mutationCommits++
 		},
 		lidLearn: pairs => {
 			call('lid_learn', { pairs }, Buffer.alloc(0))

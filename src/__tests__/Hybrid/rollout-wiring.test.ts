@@ -24,9 +24,13 @@ import {
 	getMediaRoutingStats,
 	makeNoiseHandlerForSocket
 } from '../../Hybrid/bridge'
-import { getAppStateRoutingStats } from '../../Hybrid/bridge'
+import { getAppStateRoutingStats, getSignalRoutingStats } from '../../Hybrid/bridge'
+import { makeLibSignalRepository } from '../../Signal/libsignal'
 import type { LTHashState, WAPatchCreate } from '../../Types'
+import { addTransactionCapability } from '../../Utils/auth-utils'
 import { decodePatches, decodeSyncdSnapshot, encodeSyncdPatch, newLTHashState } from '../../Utils/chat-utils'
+import { generateSignalPubKey } from '../../Utils/crypto'
+import { useMultiFileAuthState } from '../../Utils/use-multi-file-auth-state'
 import { downloadAndProcessHistorySyncNotification } from '../../Utils/history'
 import { downloadEncryptedContent, encryptedStream, getMediaKeys } from '../../Utils/messages-media'
 import type { KeyPair } from '../../Types'
@@ -842,5 +846,224 @@ describe('Fase 10 wiring: app-state sync', () => {
 		expect(fromTs.state).toEqual(tsEncoded.state)
 		expect(fromHybrid.state).toEqual(hybridEncoded.state)
 		expect(fromHybrid.mutationMap).toEqual(fromTs.mutationMap)
+	})
+})
+
+describe('Fase 10 wiring: signal repository', () => {
+	const ALICE_JID = '111@s.whatsapp.net'
+	const BOB_JID = '222@s.whatsapp.net'
+	const CAROL_JID = '333@s.whatsapp.net'
+	const GROUP_JID = '123456789@g.us'
+	const text = (s: string) => Buffer.from(s, 'utf8')
+	const asText = (b: Uint8Array) => Buffer.from(b).toString('utf8')
+
+	type Peer = Awaited<ReturnType<typeof makePeer>>
+
+	const makePeer = async (jid: string, hybrid: boolean) => {
+		const { mkdtempSync } = await import('fs')
+		const { tmpdir } = await import('os')
+		const { join } = await import('path')
+		// @ts-ignore - libsignal ships no types for the keyhelper surface
+		const libsignal = (await import('libsignal')).default
+		const dir = mkdtempSync(join(tmpdir(), 'baileys-f10-signal-'))
+		const { state } = await useMultiFileAuthState(dir)
+		const keys = addTransactionCapability(state.keys, silentLogger() as never, {
+			maxCommitRetries: 5,
+			delayBetweenTriesMs: 10
+		})
+		const authState = { creds: state.creds, keys }
+		const preKey = await libsignal.keyhelper.generatePreKey(1)
+		await keys.set({
+			'pre-key': {
+				'1': { private: Buffer.from(preKey.keyPair.privKey), public: Buffer.from(preKey.keyPair.pubKey) }
+			}
+		})
+		const { creds } = state
+		const bundle = {
+			registrationId: creds.registrationId,
+			identityKey: Buffer.from(generateSignalPubKey(creds.signedIdentityKey.public)),
+			signedPreKey: {
+				keyId: creds.signedPreKey.keyId,
+				publicKey: Buffer.from(generateSignalPubKey(creds.signedPreKey.keyPair.public)),
+				signature: Buffer.from(creds.signedPreKey.signature)
+			},
+			preKey: { keyId: 1, publicKey: Buffer.from(preKey.keyPair.pubKey) }
+		}
+
+		setFlags(hybrid ? { BAILEYS_HYBRID_SIGNAL: '1' } : {})
+		const repo = makeLibSignalRepository(authState, silentLogger() as never)
+		setFlags({})
+		return { jid, dir, authState, creds, repo, bundle, libsignal }
+	}
+
+	const cleanup = (peer: Peer) => {
+		peer.repo.close?.()
+	}
+
+	it('runs a full 1:1 conversation between a TS peer and a hybrid peer, in both directions', async () => {
+		const statsBefore = getSignalRoutingStats()
+		const alice = await makePeer(ALICE_JID, false)
+		const bob = await makePeer(BOB_JID, true)
+		try {
+			// hybrid injects Alice's bundle, encrypts (pkmsg), TS decrypts
+			await bob.repo.injectE2ESession({ jid: ALICE_JID, session: alice.bundle })
+			const first = await bob.repo.encryptMessage({ jid: ALICE_JID, data: text('hello alice, from hybrid bob') })
+			expect(first.type).toBe('pkmsg')
+			const pt1 = await alice.repo.decryptMessage({ jid: BOB_JID, type: first.type, ciphertext: first.ciphertext })
+			expect(asText(pt1)).toBe('hello alice, from hybrid bob')
+
+			// TS injects Bob's bundle, encrypts (pkmsg), hybrid decrypts
+			await alice.repo.injectE2ESession({ jid: BOB_JID, session: bob.bundle })
+			const reply = await alice.repo.encryptMessage({ jid: BOB_JID, data: text('hi bob, from ts alice') })
+			expect(reply.type).toBe('pkmsg')
+			const pt2 = await bob.repo.decryptMessage({ jid: ALICE_JID, type: reply.type, ciphertext: reply.ciphertext })
+			expect(asText(pt2)).toBe('hi bob, from ts alice')
+
+			// established sessions: plain messages both ways
+			for (let i = 0; i < 3; i++) {
+				const a = await bob.repo.encryptMessage({ jid: ALICE_JID, data: text(`hybrid #${i}`) })
+				expect(a.type).toBe('msg')
+				expect(asText(await alice.repo.decryptMessage({ jid: BOB_JID, type: a.type, ciphertext: a.ciphertext }))).toBe(
+					`hybrid #${i}`
+				)
+				const b = await alice.repo.encryptMessage({ jid: BOB_JID, data: text(`ts #${i}`) })
+				expect(asText(await bob.repo.decryptMessage({ jid: ALICE_JID, type: b.type, ciphertext: b.ciphertext }))).toBe(
+					`ts #${i}`
+				)
+			}
+
+			const statsAfter = getSignalRoutingStats()
+			expect(statsAfter.coresCreated - statsBefore.coresCreated).toBeGreaterThan(0)
+			expect(statsAfter.mutationCommits - statsBefore.mutationCommits).toBeGreaterThan(0)
+
+			// persist-before-resolve: a NEW hybrid repository over the
+			// same store (fresh core) continues the conversation without
+			// any in-core state from the first repository
+			setFlags({ BAILEYS_HYBRID_SIGNAL: '1' })
+			const bob2Repo = makeLibSignalRepository(bob.authState, silentLogger() as never)
+			setFlags({})
+			try {
+				const next = await alice.repo.encryptMessage({ jid: BOB_JID, data: text('after repo swap') })
+				const pt = await bob2Repo.decryptMessage({ jid: ALICE_JID, type: next.type, ciphertext: next.ciphertext })
+				expect(asText(pt)).toBe('after repo swap')
+			} finally {
+				bob2Repo.close?.()
+			}
+		} finally {
+			cleanup(alice)
+			cleanup(bob)
+		}
+	})
+
+	it('imports a replenished pre-key on demand when a pkmsg references it', async () => {
+		const bob = await makePeer(BOB_JID, true)
+		const alice = await makePeer(ALICE_JID, false)
+		try {
+			// force Bob's core to bootstrap BEFORE pre-key 77 exists
+			await bob.repo.injectE2ESession({ jid: ALICE_JID, session: alice.bundle })
+
+			// replenishment: pre-key 77 lands in Bob's store afterwards
+			const preKey77 = await bob.libsignal.keyhelper.generatePreKey(77)
+			await bob.authState.keys.set({
+				'pre-key': {
+					'77': { private: Buffer.from(preKey77.keyPair.privKey), public: Buffer.from(preKey77.keyPair.pubKey) }
+				}
+			})
+
+			// a fresh TS peer whose bundle for Bob references pre-key 77
+			const bundle77 = {
+				...bob.bundle,
+				preKey: { keyId: 77, publicKey: Buffer.from(preKey77.keyPair.pubKey) }
+			}
+			await alice.repo.injectE2ESession({ jid: BOB_JID, session: bundle77 })
+			const enc = await alice.repo.encryptMessage({ jid: BOB_JID, data: text('for your new pre-key') })
+			expect(enc.type).toBe('pkmsg')
+			const pt = await bob.repo.decryptMessage({ jid: ALICE_JID, type: enc.type, ciphertext: enc.ciphertext })
+			expect(asText(pt)).toBe('for your new pre-key')
+
+			// the consumed pre-key is deleted from the store (B3 batch)
+			const { '77': consumed } = await bob.authState.keys.get('pre-key', ['77'])
+			expect(consumed == null).toBe(true)
+		} finally {
+			cleanup(alice)
+			cleanup(bob)
+		}
+	})
+
+	it('runs group sender-key flows in both directions', async () => {
+		const alice = await makePeer(ALICE_JID, false)
+		const bob = await makePeer(BOB_JID, true)
+		try {
+			// hybrid -> TS
+			const sent = await bob.repo.encryptGroupMessage({ group: GROUP_JID, meId: BOB_JID, data: text('group hello') })
+			await alice.repo.processSenderKeyDistributionMessage({
+				item: { groupId: GROUP_JID, axolotlSenderKeyDistributionMessage: sent.senderKeyDistributionMessage },
+				authorJid: BOB_JID
+			})
+			const pt = await alice.repo.decryptGroupMessage({ group: GROUP_JID, authorJid: BOB_JID, msg: sent.ciphertext })
+			expect(asText(pt)).toBe('group hello')
+
+			// TS -> hybrid
+			const sent2 = await alice.repo.encryptGroupMessage({ group: GROUP_JID, meId: ALICE_JID, data: text('group reply') })
+			await bob.repo.processSenderKeyDistributionMessage({
+				item: { groupId: GROUP_JID, axolotlSenderKeyDistributionMessage: sent2.senderKeyDistributionMessage },
+				authorJid: ALICE_JID
+			})
+			const pt2 = await bob.repo.decryptGroupMessage({ group: GROUP_JID, authorJid: ALICE_JID, msg: sent2.ciphertext })
+			expect(asText(pt2)).toBe('group reply')
+		} finally {
+			cleanup(alice)
+			cleanup(bob)
+		}
+	})
+
+	it('survives a peer identity change on the hybrid decrypt path', async () => {
+		const bob = await makePeer(BOB_JID, true)
+		const carol = await makePeer(CAROL_JID, false)
+		try {
+			await carol.repo.injectE2ESession({ jid: BOB_JID, session: bob.bundle })
+			const m1 = await carol.repo.encryptMessage({ jid: BOB_JID, data: text('before rotation') })
+			expect(asText(await bob.repo.decryptMessage({ jid: CAROL_JID, type: m1.type, ciphertext: m1.ciphertext }))).toBe(
+				'before rotation'
+			)
+
+			// Carol rotates her identity (new auth state, same JID). Her
+			// fresh bundle fetch for Bob carries a different one-time
+			// pre-key (key 1 was consumed by her first session), exactly
+			// as a server-issued bundle would.
+			const preKey2 = await bob.libsignal.keyhelper.generatePreKey(2)
+			await bob.authState.keys.set({
+				'pre-key': {
+					'2': { private: Buffer.from(preKey2.keyPair.privKey), public: Buffer.from(preKey2.keyPair.pubKey) }
+				}
+			})
+			const bobBundle2 = { ...bob.bundle, preKey: { keyId: 2, publicKey: Buffer.from(preKey2.keyPair.pubKey) } }
+			const carol2 = await makePeer(CAROL_JID, false)
+			try {
+				await carol2.repo.injectE2ESession({ jid: BOB_JID, session: bobBundle2 })
+				const m2 = await carol2.repo.encryptMessage({ jid: BOB_JID, data: text('after rotation') })
+				expect(m2.type).toBe('pkmsg')
+				expect(
+					asText(await bob.repo.decryptMessage({ jid: CAROL_JID, type: m2.type, ciphertext: m2.ciphertext }))
+				).toBe('after rotation')
+
+				// Bob's store now trusts Carol's NEW identity, and Bob can reply
+				const { [bob.repo.jidToSignalProtocolAddress(CAROL_JID)]: storedIdentity } = await bob.authState.keys.get(
+					'identity-key',
+					[bob.repo.jidToSignalProtocolAddress(CAROL_JID)]
+				)
+				expect(Buffer.from(storedIdentity!).equals(Buffer.from(carol2.bundle.identityKey))).toBe(true)
+
+				const reply = await bob.repo.encryptMessage({ jid: CAROL_JID, data: text('welcome back') })
+				expect(
+					asText(await carol2.repo.decryptMessage({ jid: BOB_JID, type: reply.type, ciphertext: reply.ciphertext }))
+				).toBe('welcome back')
+			} finally {
+				cleanup(carol2)
+			}
+		} finally {
+			cleanup(carol)
+			cleanup(bob)
+		}
 	})
 })

@@ -872,6 +872,28 @@ fn op_import(state: &mut SignalState, header: &Map<String, Value>) -> Result<Sig
                 .insert(address, key);
         }
     }
+    // Fase 10 addition: one-time pre-keys can also arrive via import.
+    // Bootstrap seeds the initial set, but WhatsApp replenishes pre-keys
+    // during a connection's life (uploadPreKeys), and a peer's pkmsg can
+    // reference one the core has never seen; the repository imports it
+    // from the TS store on demand instead of failing the decrypt.
+    // Saving an id that already exists overwrites it with the same key
+    // (the store is the source of truth), so imports are idempotent.
+    if let Some(list) = header.get("preKeys").and_then(Value::as_array) {
+        for item in list {
+            let item = item
+                .as_object()
+                .ok_or("SIGNAL_BAD_INPUT: preKeys entries must be objects")?;
+            let key_id = req_u32(item, "keyId")?;
+            let kp = key_pair_from_json(item.get("keyPair").ok_or("SIGNAL_BAD_INPUT: keyPair")?, "prekey")?;
+            futures::executor::block_on(
+                state
+                    .prekeys
+                    .save_pre_key(key_id.into(), &PreKeyRecord::new(key_id.into(), &kp)),
+            )
+            .map_err(|e| format!("SIGNAL_STORE: {e}"))?;
+        }
+    }
     if let Some(sender_keys) = header.get("senderKeys").and_then(Value::as_object) {
         for (name, structures) in sender_keys {
             let record = sender_record_from_structures(structures)?;
