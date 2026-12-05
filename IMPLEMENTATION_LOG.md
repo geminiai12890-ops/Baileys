@@ -86,9 +86,90 @@ Skills: test-driven-development (RED first), systematic-debugging
   passed this run — they are environment-flaky and unrelated to this
   change (no existing source files were modified).
 
+## Phase 2 — R-1 WABinary codec in Rust
+
+Skills: test-driven-development (parity harness written first, watched
+failing on the missing exports), systematic-debugging (napi Buffer
+return-path leak hunt; E0499 borrow fixes), verification-before-completion
+(parity + bench + full jest + smoke, all fresh below).
+
+- **Flat format WBF1** (design R-1, rule B1): one buffer per node tree —
+  `u8 contentKind, str tag, u32be attrCount + string pairs, content as
+  string / bytes / childCount + recursive nodes`, `str = u32be len +
+  utf8`. TS flattens in ONE pass into a growable buffer; Rust encodes
+  from borrowed byte slices (zero String allocs on the encode path) and
+  decodes into `Cow` strings (dictionary tokens borrow the 'static
+  tables). Documented in `native/README.md`.
+- **Port fidelity:** `native/src/codec.rs` ports encode.ts/decode.ts
+  including quirks — token precedence over nibble/hex/JID, `parseInt`
+  agent → domainType, `jidDecode` split rules, FB_JID/INTEROP_JID
+  decode-only tags. Token tables are **generated** from the TS constants
+  (`native/gen-tokens.mjs` → `native/src/tokens.rs`, DICT_VERSION 3);
+  the Rust token map is built in the same order as TS (singles, then
+  dictionaries overwriting).
+- **TDD RED:** `native/codec-parity.test.mjs` first failed with
+  `native must export encodeNodeStanza`. **GREEN: 243 fixtures pass** —
+  the 5 Task 0 workloads, ~38 hand-built edge cases (empty/long/unicode
+  strings incl. BINARY_20 and BINARY_32 sizes, nibble/hex odd+even,
+  JID plain/device/LID/hosted/agent/empty-user/group/broadcast, byte
+  contents 0 B–1.1 MB, deep nesting, 40 attrs), 200 seeded generated
+  trees, and hand-crafted FB_JID/INTEROP_JID decode fixtures. Checks per
+  fixture: Rust encode == TS encode byte-for-byte; TS decode of Rust
+  bytes == TS decode of TS bytes; Rust decode (via WBF1 + unflatten)
+  == TS decode.
+- **Systematic debugging — the "leak":** the first bench run showed
+  fanout-64 decode at 1,437 ops/s and bench RSS ballooning to 2.2 GB.
+  Isolation (per-export loops, forced GC) showed RSS growing ~output
+  size per call on the codec exports only. Root cause #1: napi 2's
+  by-value `Buffer::from(Vec<u8>)` return path never reclaims the Vec.
+  Switching returns to bindgen `Uint8Array` (proper finalizer) plus a
+  settle test (GC + event-loop turns) proved the remainder is
+  allocator high-water, not a leak: after settling, a second 30k-decode
+  batch added **0 MB**. Ruling recorded in `native/README.md`.
+- **Performance work:** three flatten implementations were measured
+  (per-string Buffers → two-pass exact-size → single-pass growable);
+  Rust-side: FNV-1a token map (std SipHash was slow on short keys),
+  byte-based nibble/hex packing (was a `Vec<char>` per JID string),
+  borrowed-slice encode parse, `Cow` decode strings, unflatten without
+  subarray allocs and with view (not copy) byte contents — matching the
+  TS decoder's slice semantics.
+- **Benchmark** (`bench/codec-bench-rust.mjs`, same methodology as
+  Task 0 — median of 3, bridge path incl. flatten/unflatten; TS
+  baseline from `bench/BASELINE.md`):
+
+  | Workload | Encode Rust vs TS | Decode Rust vs TS |
+  |---|---:|---:|
+  | ack | 73,179 vs 180,915 (0.40×) | 113,020 vs 426,411 (0.27×) |
+  | text-1to1 | 65,524 vs 89,096 (0.74×) | 81,545 vs 350,628 (0.23×) |
+  | fanout-8 | 19,028 vs 11,360 (1.68×) | 18,939 vs 54,928 (0.34×) |
+  | fanout-64 | **3,190 vs 1,017 (3.14×)** | 3,118 vs 7,929 (0.39×) |
+  | appstate-patch | 52,342 vs 33,670 (1.55×) | 63,461 vs 269,575 (0.24×) |
+
+  Honest scorecard against the R-1 verification line: parity 100% ✓;
+  fanout-64 encode ≥3× ✓ (3.14× this run; earlier runs 2.82–3.12×, so
+  it sits at the gate, not comfortably above it); appstate-patch encode
+  ≥3× ✗ (1.55× — at 1.1 KB the fixed napi/flatten overhead dominates;
+  small stanzas are slower through the bridge in both directions, ack
+  encode 0.40×). **Decode through the bridge is slower than TS at every
+  size** (0.23–0.39×): the flat format forces a second tree walk
+  (unflatten) that the single-pass TS decoder doesn't pay. Native-only
+  decode (pre-flattened comparison excluded) is 8,220 ops/s on
+  fanout-64 vs TS 7,929 — the loss is the flat transit, not the Rust.
+  Implication, not hidden: enabling `BAILEYS_HYBRID_CODEC` today pays
+  off only for large-stanza encode; a size threshold in the bridge
+  would be the sensible follow-up before any call-site rewiring.
+- **Bridge wiring:** `encodeBinaryNodeHybrid` / `decodeBinaryNodeHybrid`
+  in `src/Hybrid/bridge.ts`, gated by `BAILEYS_HYBRID_CODEC=1`, TS
+  fallback on any native error (incl. `COMPRESSED:` rejection).
+  No existing `src/WABinary` or socket call sites were modified.
+- **Verification (fresh):** parity 243/243 ✓; `node
+  native/smoke.test.mjs` → all assertions passed ✓; full jest
+  **505/505 tests, 36/36 suites** ✓ (the deliberate-panic stderr line
+  during the run is the Task 1 smoke export, cosmetic as before).
+
 ## Not done / next
 
 - No push performed (main agent pushes via GitHub API after review).
-- Next per design: R-1 WABinary codec in Rust with byte-for-byte parity
-  tests against the TS codec on these Task 0 fixtures, behind the
-  `BAILEYS_HYBRID_CODEC` flag.
+- Next per design: R-2 Noise + framing in Rust — noting the Phase 2
+  lesson that per-stanza fixed bridge overhead dominates small inputs,
+  and the open follow-up of a size threshold for the codec flag.

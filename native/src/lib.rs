@@ -6,6 +6,9 @@
 //!   as a structured error (`PANIC: <message>`), never propagated into Node.
 //! - Errors are codes, not panics: `CORE_NOT_FOUND`, `PANIC`.
 
+mod codec;
+mod tokens;
+
 use napi::bindgen_prelude::{BigInt, Buffer, Error, Result};
 use napi_derive::napi;
 use std::collections::HashMap;
@@ -85,6 +88,35 @@ pub fn ping(id: BigInt, data: Buffer) -> Result<Buffer> {
                 "CORE_NOT_FOUND: no live core with id {id}"
             ))),
         }
+    })
+}
+
+/// R-1: encode one stanza from its WBF1 flat description (B1: one flat
+/// buffer in, one flat buffer out). Stateless — no core handle needed.
+///
+/// The result is returned as a bindgen `Uint8Array`, NOT as
+/// `Buffer::from(Vec<u8>)`: in napi 2 the by-value `Buffer` return path
+/// leaks the Vec's allocation on every call (measured: ~24 MB RSS per
+/// 1k fanout-64 decodes, linear and GC-proof). The bindgen Uint8Array
+/// conversion attaches a finalizer that reconstructs and drops the Vec,
+/// so V8 reclaims the memory. The TS bridge wraps it with `Buffer.from`.
+#[napi]
+pub fn encode_node_stanza(flat: Buffer) -> Result<napi::bindgen_prelude::Uint8Array> {
+    guard(move || {
+        codec::encode_node_stanza(&flat)
+            .map(napi::bindgen_prelude::Uint8Array::from)
+            .map_err(Error::from_reason)
+    })
+}
+
+/// R-1: decode one stanza (leading prefix byte included) into its WBF1
+/// flat description for the TS side to unflatten.
+#[napi]
+pub fn decode_node_stanza(stanza: Buffer) -> Result<napi::bindgen_prelude::Uint8Array> {
+    guard(move || {
+        codec::decode_node_stanza(&stanza)
+            .map(napi::bindgen_prelude::Uint8Array::from)
+            .map_err(Error::from_reason)
     })
 }
 
