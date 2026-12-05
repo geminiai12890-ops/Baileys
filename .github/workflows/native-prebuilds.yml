@@ -10,6 +10,17 @@ name: Native Prebuilds
 #
 # NOTE: this workflow has not been executed in CI yet (authored
 # 2026-12-06); the verified path is the committed linux-x64 prebuild.
+#
+# CPU BASELINE RULING (Phase 13, supersedes the original static-feature
+# choice): shipped prebuilds must NEVER statically enable optional ISA
+# extensions (+aes, +sha, +pclmulqdq, ...). Static target-features make
+# the RustCrypto crates' cpufeatures detection compile to constant-true,
+# removing the runtime cpuid guards — the resulting binary executes
+# SHA/AES instructions unconditionally and dies with SIGILL (exit 132)
+# on CPUs/hypervisors that do not expose them (observed live). Build
+# with the plain baseline only; the aes/sha2 crates then accelerate via
+# runtime detection where the CPU supports it and fall back to software
+# where it does not.
 
 on:
   release:
@@ -27,10 +38,10 @@ jobs:
           - target_name: linux-x64
             runner: ubuntu-22.04
             artifact: libbaileys_native.so
-            # Portable baseline: x86-64-v2 (2008+ CPUs) plus explicit
-            # AES/SHA codegen so the aes/sha2 crates emit hardware
-            # paths instead of software fallbacks.
-            rustflags: '-C target-cpu=x86-64-v2 -C target-feature=+aes,+sha,+pclmulqdq'
+            # Portable baseline ONLY: x86-64-v2 (2008+ CPUs). No static
+            # +aes/+sha/+pclmulqdq — see the CPU baseline ruling above;
+            # hardware crypto is selected at runtime by the crates.
+            rustflags: '-C target-cpu=x86-64-v2'
           - target_name: linux-arm64
             runner: ubuntu-24.04-arm
             artifact: libbaileys_native.so
@@ -38,7 +49,7 @@ jobs:
           - target_name: darwin-x64
             runner: macos-13
             artifact: libbaileys_native.dylib
-            rustflags: '-C target-cpu=x86-64-v2 -C target-feature=+aes,+sha,+pclmulqdq'
+            rustflags: '-C target-cpu=x86-64-v2'
           - target_name: darwin-arm64
             runner: macos-14
             artifact: libbaileys_native.dylib
@@ -46,7 +57,7 @@ jobs:
           - target_name: win32-x64
             runner: windows-latest
             artifact: baileys_native.dll
-            rustflags: '-C target-cpu=x86-64-v2 -C target-feature=+aes,+sha,+pclmulqdq'
+            rustflags: '-C target-cpu=x86-64-v2'
     steps:
       - uses: actions/checkout@v4
 
