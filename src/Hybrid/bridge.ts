@@ -1,4 +1,5 @@
 import Long from 'long'
+import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -13,6 +14,7 @@ import type {
 	LTHashState,
 	NoiseCertificateRoot,
 	WAMessage,
+	WAPatchCreate,
 	WAPatchName
 } from '../Types/index.js'
 import type { ILogger } from '../Utils/logger.js'
@@ -106,6 +108,8 @@ type NativeCoreBindings = {
 	appStatePatchSize?: (input: Buffer) => number
 	appStateSnapshotInto?: (input: Buffer, out: Buffer) => number
 	appStateSnapshotSize?: (input: Buffer) => number
+	appStateEncodePatchInto?: (input: Buffer, out: Buffer) => number
+	appStateEncodePatchSize?: (input: Buffer) => number
 }
 
 let cachedNative: NativeCoreBindings | null | undefined
@@ -2716,17 +2720,19 @@ export type AppStateResultHybrid = {
 export type AppStateRoutingStats = {
 	rustPatches: number
 	rustSnapshots: number
+	rustEncodes: number
 	nullReturns: number
 	resyncs: number
 }
 
-const appStateStats: AppStateRoutingStats = { rustPatches: 0, rustSnapshots: 0, nullReturns: 0, resyncs: 0 }
+const appStateStats: AppStateRoutingStats = { rustPatches: 0, rustSnapshots: 0, rustEncodes: 0, nullReturns: 0, resyncs: 0 }
 
 export const getAppStateRoutingStats = (): AppStateRoutingStats => ({ ...appStateStats })
 
 export const resetAppStateRoutingStats = (): void => {
 	appStateStats.rustPatches = 0
 	appStateStats.rustSnapshots = 0
+	appStateStats.rustEncodes = 0
 	appStateStats.nullReturns = 0
 	appStateStats.resyncs = 0
 }
@@ -2857,4 +2863,122 @@ export const applyAppStateSnapshotHybrid = (
 	const result = runAppStateOp(native.appStateSnapshotInto, native.appStateSnapshotSize, header, snapshotWire)
 	appStateStats.rustSnapshots++
 	return result
+}
+
+export type AppStateEncodeInput = {
+	/** The mutation to encode, in encodeSyncdPatch's own input shape. */
+	patch: WAPatchCreate
+	/** Raw app-state key id bytes (the base64-decoded myAppStateKeyId). */
+	keyId: Uint8Array
+	/**
+	 * The app-state key's keyData, or null when the key is absent —
+	 * encodeSyncdPatch throws a Boom flagged isMissingKey in that
+	 * case; the bridge reports it as status 'missing-key' instead,
+	 * the decode ops' treatment.
+	 */
+	keyData: Uint8Array | null
+	/** The encoder's base LTHashState; not mutated. */
+	state: LTHashState
+	/**
+	 * AES-CBC IV for the record encryption. encodeSyncdPatch draws a
+	 * fresh random IV per call (aesEncrypt in Utils/crypto) — that
+	 * draw is its only nondeterminism, and the bridge draws it here
+	 * when no IV is supplied. Supplying one makes the output a pure
+	 * function of the inputs (the parity harness does exactly that).
+	 */
+	iv?: Uint8Array
+}
+
+export type AppStateEncodeResultHybrid = {
+	status: 'encoded' | 'missing-key'
+	/** The produced patch, decoded from patchWire. null on missing-key. */
+	patch: proto.ISyncdPatch | null
+	/** The SyncdPatch protobuf encoding (no version stamped — the stanza layer stamps it, as in TS). */
+	patchWire: Buffer | null
+	/** The encoder's new state, REMOVE-re-add quirk included. null on missing-key. */
+	state: LTHashState | null
+	indexMac: Buffer | null
+	valueMac: Buffer | null
+}
+
+const ASE1_MAGIC = Buffer.from('ASE1')
+
+type AppStateEncodeHeaderOut = {
+	status: 'encoded' | 'missing-key'
+	state: { version: number; hash: string; indexValueMap: [string, string][] } | null
+	indexMac: string | null
+	valueMac: string | null
+}
+
+/**
+ * Encode one outgoing app-state patch through Rust: the
+ * encodeSyncdPatch semantics (key expansion, record encryption,
+ * value/index MACs, LTHash update, snapshot + patch MACs). The
+ * SyncActionData plaintext is built with protobufjs exactly as
+ * chat-utils builds it and crosses once with the state, key and IV;
+ * the SyncdPatch wire and the new state cross back once. Returns
+ * null when the module is disabled. No call sites are rewired.
+ */
+export const encodeAppStatePatchHybrid = (input: AppStateEncodeInput): AppStateEncodeResultHybrid | null => {
+	const native = appStateNative()
+	if (!native?.appStateEncodePatchInto || !native?.appStateEncodePatchSize) {
+		appStateStats.nullReturns++
+		return null
+	}
+
+	const { patch, state } = input
+	const iv = input.iv ? Buffer.from(input.iv) : randomBytes(16)
+	if (iv.length !== 16) {
+		throw new Error('app-state encode: iv must be 16 bytes')
+	}
+
+	const indexBuffer = Buffer.from(JSON.stringify(patch.index))
+	const dataProto = proto.SyncActionData.fromObject({
+		index: indexBuffer,
+		value: patch.syncAction,
+		padding: new Uint8Array(0),
+		version: patch.apiVersion
+	})
+	const plain = proto.SyncActionData.encode(dataProto).finish()
+
+	const header = {
+		name: patch.type,
+		operation: patch.operation,
+		keyId: Buffer.from(input.keyId).toString('base64'),
+		...(input.keyData ? { keyData: Buffer.from(input.keyData).toString('base64') } : {}),
+		iv: iv.toString('base64'),
+		state: {
+			version: state.version,
+			hash: Buffer.from(state.hash).toString('base64'),
+			indexValueMap: Object.entries(state.indexValueMap).map(
+				([k, v]) => [k, Buffer.from(v.valueMac as Uint8Array).toString('base64')] as [string, string]
+			)
+		}
+	}
+	const headerBytes = Buffer.from(JSON.stringify(header))
+	const headerLen = Buffer.alloc(4)
+	headerLen.writeUInt32BE(headerBytes.length)
+	const frame = Buffer.concat([ASE1_MAGIC, headerLen, headerBytes, Buffer.from(plain)])
+	const out = callInto(native.appStateEncodePatchInto, native.appStateEncodePatchSize, frame, frame.length + 1024)
+	const outHeaderLen = out.readUInt32BE(0)
+	const parsed = JSON.parse(out.subarray(4, 4 + outHeaderLen).toString()) as AppStateEncodeHeaderOut
+	const patchWire = parsed.status === 'encoded' ? out.subarray(4 + outHeaderLen) : null
+	appStateStats.rustEncodes++
+
+	return {
+		status: parsed.status,
+		patch: patchWire ? proto.SyncdPatch.decode(patchWire) : null,
+		patchWire,
+		state: parsed.state
+			? {
+					version: parsed.state.version,
+					hash: Buffer.from(parsed.state.hash, 'base64'),
+					indexValueMap: Object.fromEntries(
+						parsed.state.indexValueMap.map(([k, v]) => [k, { valueMac: Buffer.from(v, 'base64') }])
+					)
+				}
+			: null,
+		indexMac: parsed.indexMac ? Buffer.from(parsed.indexMac, 'base64') : null,
+		valueMac: parsed.valueMac ? Buffer.from(parsed.valueMac, 'base64') : null
+	}
 }

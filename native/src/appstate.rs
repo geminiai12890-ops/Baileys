@@ -47,7 +47,7 @@
 //!
 //! No key material is ever placed in an error or a log line (§11).
 
-use aes::cipher::{BlockDecrypt, KeyInit};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::Aes256;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -739,6 +739,276 @@ pub fn apply_patch(input: &OpInput) -> Result<OpOutput, String> {
         ProcessResult::Malformed(mutations) => Ok(out("malformed", true, None, Some(failed_state), mutations)),
         ProcessResult::MissingKey => Ok(out("missing-key", false, None, None, Vec::new())),
     }
+}
+
+// ---------------------------------------------------------------------------
+// AES-256-CBC encrypt (chat-utils' aesEncrypt: IV prefixed, PKCS7
+// padding). The IV is an input, not drawn here: TS draws it with
+// randomBytes per call, which is encodeSyncdPatch's only
+// nondeterminism — the caller (bridge) owns the draw so the engine
+// stays a pure function of its frame.
+// ---------------------------------------------------------------------------
+
+fn aes_cbc_encrypt(plain: &[u8], key: &[u8], iv: &[u8; 16]) -> Vec<u8> {
+    let cipher = Aes256::new_from_slice(key).expect("value encryption key is 32 bytes");
+    let pad = 16 - (plain.len() % 16);
+    let mut data = Vec::with_capacity(plain.len() + pad);
+    data.extend_from_slice(plain);
+    data.extend(std::iter::repeat_n(pad as u8, pad));
+    let mut out = Vec::with_capacity(16 + data.len());
+    out.extend_from_slice(iv);
+    let mut prev = *iv;
+    for chunk in data.chunks_exact(16) {
+        let mut block = [0u8; 16];
+        for i in 0..16 {
+            block[i] = chunk[i] ^ prev[i];
+        }
+        let mut b = aes::Block::clone_from_slice(&block);
+        cipher.encrypt_block(&mut b);
+        out.extend_from_slice(&b);
+        prev.copy_from_slice(&b);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Minimal protobuf wire writer for the SyncdPatch the encoder emits
+// (field numbers mirror the decoders above; field order mirrors
+// protobufjs, which writes in ascending field order, and the
+// mutation's operation varint is always written — protobufjs writes
+// it because the property is present on the TS encoder's object,
+// including SET=0).
+// ---------------------------------------------------------------------------
+
+fn w_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn w_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+    w_varint(out, (field << 3) | 2);
+    w_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn enc_blob(blob: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(blob.len() + 3);
+    w_bytes(&mut v, 1, blob);
+    v
+}
+
+fn enc_patch_wire(
+    operation: u64,
+    index_mac: &[u8],
+    value_blob: &[u8],
+    key_id: &[u8],
+    snapshot_mac: &[u8],
+    patch_mac: &[u8],
+) -> Vec<u8> {
+    let key_id_msg = enc_blob(key_id);
+    let mut record = Vec::new();
+    w_bytes(&mut record, 1, &enc_blob(index_mac));
+    w_bytes(&mut record, 2, &enc_blob(value_blob));
+    w_bytes(&mut record, 3, &key_id_msg);
+    let mut mutation = Vec::new();
+    w_varint(&mut mutation, 1 << 3);
+    w_varint(&mut mutation, operation);
+    w_bytes(&mut mutation, 2, &record);
+    let mut patch = Vec::new();
+    w_bytes(&mut patch, 2, &mutation);
+    w_bytes(&mut patch, 4, snapshot_mac);
+    w_bytes(&mut patch, 5, patch_mac);
+    w_bytes(&mut patch, 6, &key_id_msg);
+    patch
+}
+
+// ---------------------------------------------------------------------------
+// The encoder: encodeSyncdPatch, line for line. The plaintext
+// SyncActionData wire crosses in the frame (the bridge builds it with
+// protobufjs exactly as chat-utils does, the R-6/R-7 object-shaping
+// precedent); the index is read back out of that wire, so the
+// encrypted payload and the index MAC can never disagree. All crypto
+// reuses this module's primitives — expansion, generate_mac,
+// snapshot_mac, patch_mac, LtGen — no parallel implementation.
+// ---------------------------------------------------------------------------
+
+pub struct EncodeInput {
+    pub name: String,
+    pub operation: u64,
+    pub key_id: Vec<u8>,
+    pub key_data: Option<Vec<u8>>,
+    pub iv: [u8; 16],
+    pub state: StateIn,
+    pub plain: Vec<u8>,
+}
+
+pub struct EncodeOutput {
+    pub status: &'static str,
+    pub state: Option<StateIn>,
+    pub patch_wire: Vec<u8>,
+    pub index_mac: Option<[u8; 32]>,
+    pub value_mac: Option<[u8; 32]>,
+    pub snapshot_mac: Option<[u8; 32]>,
+    pub patch_mac: Option<[u8; 32]>,
+}
+
+pub fn encode_patch(input: &EncodeInput) -> Result<EncodeOutput, String> {
+    let missing = EncodeOutput {
+        status: "missing-key",
+        state: None,
+        patch_wire: Vec::new(),
+        index_mac: None,
+        value_mac: None,
+        snapshot_mac: None,
+        patch_mac: None,
+    };
+    let Some(key_data) = input.key_data.as_deref() else {
+        return Ok(missing);
+    };
+    if input.state.hash.len() != 128 {
+        return Err("APPSTATE_BAD_INPUT: state hash must be 128 bytes".to_string());
+    }
+    let keys = expand_keys(key_data);
+    let Some(index) = sync_action_index(&input.plain) else {
+        return Err("APPSTATE_BAD_INPUT: SyncActionData wire has no index".to_string());
+    };
+    let index = index.to_vec();
+    let index_mac = hmac_sha256(&keys.index, &index);
+    let enc_value = aes_cbc_encrypt(&input.plain, &keys.value_encryption, &input.iv);
+    let value_mac = generate_mac(input.operation, &enc_value, &input.key_id, &keys.value_mac);
+
+    let mut gen = LtGen::new(input.state.map.clone());
+    gen.mix(&index_mac, &value_mac, input.operation);
+    let (hash, mut map) = gen.finish(&input.state.hash);
+    // The TS encoder's quirk, preserved exactly: after the LTHash
+    // mix it unconditionally (re)writes this index's entry into its
+    // own state map — for a REMOVE of a present index the mix deleted
+    // the entry, so the assignment re-adds it (at the end of the
+    // map, matching JS delete-then-assign key order); for a SET the
+    // entry is already there with this valueMac. This is why an
+    // encoder-chained state's snapshotMac can diverge from every
+    // decoder's — both decoders agree with each other; the encoder
+    // is the odd one out, and byte parity requires reproducing it.
+    if let Some(entry) = map.iter_mut().find(|(k, _)| k[..] == index_mac[..]) {
+        entry.1 = value_mac.to_vec();
+    } else {
+        map.push((index_mac.to_vec(), value_mac.to_vec()));
+    }
+
+    let version = input.state.version + 1;
+    let snap_mac = snapshot_mac(&hash, version, &input.name, &keys.snapshot_mac);
+    let p_mac = patch_mac(&snap_mac, &[&value_mac], version, &input.name, &keys.patch_mac);
+
+    let mut value_blob = enc_value;
+    value_blob.extend_from_slice(&value_mac);
+    let patch_wire = enc_patch_wire(input.operation, &index_mac, &value_blob, &input.key_id, &snap_mac, &p_mac);
+
+    Ok(EncodeOutput {
+        status: "encoded",
+        state: Some(StateIn { version, hash: hash.to_vec(), map }),
+        patch_wire,
+        index_mac: Some(index_mac),
+        value_mac: Some(value_mac),
+        snapshot_mac: Some(snap_mac),
+        patch_mac: Some(p_mac),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ASE1 framing for the encode op: one buffer in, one buffer out
+// (B1). Input:
+//   'ASE1' + u32be headerLen + header JSON + SyncActionData wire
+//   header: { name, operation, keyId (b64), keyData (b64, absent =
+//             missing key), iv (b64, 16 bytes),
+//             state: { version, hash (b64), indexValueMap:
+//                      [[indexMacB64, valueMacB64], ...] } }
+// Output:
+//   u32be headerLen + header JSON + SyncdPatch wire bytes
+//   header: { status, state: {...} | null, indexMac, valueMac,
+//             snapshotMac, patchMac (all b64 | null) }
+// ---------------------------------------------------------------------------
+
+fn parse_state_json(s: &serde_json::Value) -> Result<StateIn, String> {
+    let version = s["version"].as_u64().ok_or("APPSTATE_BAD_INPUT: state.version must be a number")?;
+    let hash = b64dec(s["hash"].as_str().ok_or("APPSTATE_BAD_INPUT: state.hash must be base64")?)?;
+    let mut map = Vec::new();
+    if let Some(entries) = s["indexValueMap"].as_array() {
+        for entry in entries {
+            let (Some(k), Some(v)) = (entry[0].as_str(), entry[1].as_str()) else {
+                return Err("APPSTATE_BAD_INPUT: state.indexValueMap entries must be [indexMacB64, valueMacB64]".to_string());
+            };
+            map.push((b64dec(k)?, b64dec(v)?));
+        }
+    }
+    Ok(StateIn { version, hash, map })
+}
+
+pub fn parse_encode_input(input: &[u8]) -> Result<EncodeInput, String> {
+    if input.len() < 8 || &input[..4] != b"ASE1" {
+        return Err("APPSTATE_BAD_INPUT: missing ASE1 magic".to_string());
+    }
+    let header_len = u32::from_be_bytes([input[4], input[5], input[6], input[7]]) as usize;
+    if input.len() < 8 + header_len {
+        return Err("APPSTATE_BAD_INPUT: truncated ASE1 header".to_string());
+    }
+    let header: serde_json::Value = serde_json::from_slice(&input[8..8 + header_len])
+        .map_err(|e| format!("APPSTATE_BAD_INPUT: header is not valid JSON: {e}"))?;
+    let plain = input[8 + header_len..].to_vec();
+
+    let name = header["name"].as_str().ok_or("APPSTATE_BAD_INPUT: header.name must be a string")?.to_string();
+    let operation = header["operation"].as_u64().ok_or("APPSTATE_BAD_INPUT: header.operation must be a number")?;
+    let key_id = b64dec(header["keyId"].as_str().ok_or("APPSTATE_BAD_INPUT: header.keyId must be base64")?)?;
+    let key_data = match header.get("keyData") {
+        Some(k) if !k.is_null() => Some(b64dec(k.as_str().ok_or("APPSTATE_BAD_INPUT: header.keyData must be base64")?)?),
+        _ => None,
+    };
+    let iv_bytes = b64dec(header["iv"].as_str().ok_or("APPSTATE_BAD_INPUT: header.iv must be base64")?)?;
+    if iv_bytes.len() != 16 {
+        return Err("APPSTATE_BAD_INPUT: iv must be 16 bytes".to_string());
+    }
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&iv_bytes);
+    let state = parse_state_json(&header["state"])?;
+
+    Ok(EncodeInput { name, operation, key_id, key_data, iv, state, plain })
+}
+
+pub fn run_encode_patch(input: &[u8]) -> Result<Vec<u8>, String> {
+    let parsed = parse_encode_input(input)?;
+    let output = encode_patch(&parsed)?;
+    let state_json = match &output.state {
+        Some(s) => serde_json::json!({
+            "version": s.version,
+            "hash": b64enc(&s.hash),
+            "indexValueMap": s.map.iter().map(|(k, v)| vec![b64enc(k), b64enc(v)]).collect::<Vec<_>>(),
+        }),
+        _ => serde_json::Value::Null,
+    };
+    let mac_json = |m: &Option<[u8; 32]>| match m {
+        Some(bytes) => serde_json::Value::String(b64enc(bytes)),
+        _ => serde_json::Value::Null,
+    };
+    let header = serde_json::json!({
+        "status": output.status,
+        "state": state_json,
+        "indexMac": mac_json(&output.index_mac),
+        "valueMac": mac_json(&output.value_mac),
+        "snapshotMac": mac_json(&output.snapshot_mac),
+        "patchMac": mac_json(&output.patch_mac),
+    });
+    let header_bytes = serde_json::to_vec(&header).map_err(|e| format!("APPSTATE_INTERNAL: header encode: {e}"))?;
+    let mut envelope = Vec::with_capacity(4 + header_bytes.len() + output.patch_wire.len());
+    envelope.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+    envelope.extend_from_slice(&header_bytes);
+    envelope.extend_from_slice(&output.patch_wire);
+    Ok(envelope)
 }
 
 // ---------------------------------------------------------------------------

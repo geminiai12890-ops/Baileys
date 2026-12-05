@@ -98,6 +98,28 @@ to `native/index.node`, where `src/Hybrid/bridge.ts` loads it).
   through the TS pipeline itself — encodeSyncdPatch chains and real
   snapshots — plus the full tamper taxonomy) and benched by
   `bench/appstate-bench.mjs`.
+- R-7 tidy-up (`src/appstate.rs`, same module): the outgoing side —
+  `encodeSyncdPatch` — as a third one-shot op in an ASE1 frame: the
+  SyncActionData wire (built by the bridge with protobufjs exactly
+  as chat-utils builds it), the caller's LTHashState, the key and
+  the AES-CBC IV cross once; the SyncdPatch wire and the new state
+  cross back once. The IV is an input because TS's `aesEncrypt`
+  draws it randomly per call — that draw is the encoder's only
+  nondeterminism, and with it fixed the Rust wire is byte-identical
+  to the TS encoder's, REMOVE-re-add quirk included. Gated by the
+  same flag (`encodeAppStatePatchHybrid`), default off, TS
+  fallback; no call sites rewired. Proven by
+  `native/appstate-encode-parity.test.mjs` (77 checks: byte parity
+  across all five collections and operation kinds, chained encodes,
+  cross-decoding through both decoders, missing key) and benched by
+  `bench/appstate-encode-bench.mjs` — where the stateless transit
+  shows its price: one crossing per single-mutation encode carries
+  the whole state, so chained-encode throughput wins at 10
+  mutations (2.56x) and loses at 500/3000 (0.14x/0.22x) to TS's
+  cheaper in-process map copies. Per-action latency stays
+  sub-millisecond-to-milliseconds either way; the op ships for
+  parity and for callers that value it, with the economics on the
+  record.
 
 ## R-7 rulings worth knowing
 

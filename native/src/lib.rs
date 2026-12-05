@@ -1159,3 +1159,31 @@ pub fn app_state_snapshot_size(input: Buffer) -> Result<u32> {
         Ok(envelope.len() as u32)
     })
 }
+
+// R-7 tidy-up: the outgoing side of the same engine — encodeSyncdPatch
+// in the ASE1 frame (see appstate.rs). Same one-shot discipline as the
+// decode ops: the SyncActionData wire, the caller's LTHashState, the
+// key and the AES IV cross once; the SyncdPatch wire and the new
+// (encoder-quirk-faithful) state cross back once. Verification-style
+// outcomes (missing key) are DATA in the envelope, never errors.
+
+#[napi]
+pub fn app_state_encode_patch_into(input: Buffer, out: Buffer) -> Result<u32> {
+    guard(move || {
+        let envelope = appstate::run_encode_patch(&input).map_err(Error::from_reason)?;
+        if out.len() < envelope.len() {
+            return Ok(0);
+        }
+        let mut out = out;
+        out[..envelope.len()].copy_from_slice(&envelope);
+        Ok(envelope.len() as u32)
+    })
+}
+
+#[napi]
+pub fn app_state_encode_patch_size(input: Buffer) -> Result<u32> {
+    guard(move || {
+        let envelope = appstate::run_encode_patch(&input).map_err(Error::from_reason)?;
+        Ok(envelope.len() as u32)
+    })
+}

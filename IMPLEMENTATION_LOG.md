@@ -1350,3 +1350,154 @@ default-off, no call sites rewired.
   design: R-8 compression utilities (bundled with this phase in
   the design's phase table, but a separate module brief), then
   Phase 9 load/leak testing and Phase 10 rollout.
+
+---
+
+## Phase 8 tidy-up — R-7 outgoing patch encoding (encodeSyncdPatch) ported
+
+Status: complete — this closes the one named functional shortcoming
+of Phase 8 ("Outgoing patch encoding (encodeSyncdPatch / the
+design's Op.AppStateEncodePatch) is not ported"). TDD: the parity
+harness was written first and watched failing
+(`encodeAppStatePatchHybrid is not a function`); then the Rust
+encoder + bridge section to green.
+
+Skills applied: executing-plans, test-driven-development (harness
+first, RED confirmed), systematic-debugging (the bench regression
+root-caused to the stateless state transit — with one probe
+artifact caught and corrected on the way, below),
+verification-before-completion (fresh full suite below).
+
+What was built:
+
+- `native/src/appstate.rs`: a third one-shot op in the same module,
+  `encode_patch`, behind `app_state_encode_patch_into/size`
+  (ASE1 frame: 'ASE1' + u32be headerLen + header JSON +
+  SyncActionData wire; output envelope = header JSON + SyncdPatch
+  wire). It reuses this module's proven primitives and nothing
+  else: `expand_keys`, `generate_mac`, `snapshot_mac`, `patch_mac`,
+  `LtGen` (mix + finish), `sync_action_index`, and an AES-256-CBC
+  *encrypt* written as the mirror of the existing decrypt (the
+  `aes` crate already in the tree — no library added; Jev's rule
+  evaluated, no genuine obstacle found). The SyncdPatch wire is
+  emitted by a small local writer whose field order mirrors
+  protobufjs (ascending; the mutation operation varint always
+  written, including SET=0, because the property is present on the
+  TS encoder's object). The bridge builds the SyncActionData
+  plaintext with protobufjs exactly as chat-utils does (the R-6/R-7
+  object-shaping precedent) and Rust reads the index back out of
+  that wire, so the encrypted payload and the index MAC can never
+  disagree. No parallel reimplementation of any primitive.
+- The TS encoder's quirk is reproduced exactly, not fixed: after
+  the LTHash mix, encodeSyncdPatch unconditionally (re)writes the
+  index's entry into its own state map. In the Rust map (insertion
+  ordered, tombstoned removals) that is: entry present -> value
+  replaced in place; entry absent (REMOVE of a present index had
+  deleted it, or REMOVE of a never-present index) -> appended at
+  the end, matching JS delete-then-assign key order. The chained
+  fixtures assert encoder-state equality at every step, so the
+  quirk is pinned by tests, not just described.
+- Bridge (`encodeAppStatePatchHybrid` in `src/Hybrid/bridge.ts`),
+  gated by the same `BAILEYS_HYBRID_APPSTATE=1`, default off, null
+  -> TS fallback; routing stats gained `rustEncodes`. Missing key
+  is reported as status 'missing-key' with no patch/state (the
+  decode ops' treatment) where TS throws the isMissingKey Boom.
+  No call sites rewired; `chat-utils.ts` untouched.
+
+Nondeterminism, identified and controlled (the brief's explicit
+ask): encodeSyncdPatch's only nondeterministic input is the
+AES-CBC IV — `aesEncrypt` (src/Utils/crypto.ts) draws
+`randomBytes(16)` per call. Everything else is a pure function of
+(key, state, index, syncAction, apiVersion, operation). The ASE1
+frame therefore carries the IV as an input: the bridge draws it
+(randomBytes) when the caller does not supply one, keeping the
+production behaviour, and the engine stays deterministic. The
+harness extracts the IV the TS encoder happened to use (the first
+16 bytes of the record's encrypted value) and injects it into the
+Rust call; it also asserts the premise (two TS encodes of one
+input differ, and the differing component is the IV prefix) and
+the consequence (two Rust encodes under one IV are
+byte-identical).
+
+Equivalence (`native/appstate-encode-parity.test.mjs`, **77
+checks**, all passing): single SET in each of the five
+collections; SET new / SET overwrite / SET of a second index type
+/ REMOVE present / REMOVE never-present; a six-step mixed chain
+where every step's SyncdPatch wire is **byte-identical** to the TS
+encoder's and every post-encode state is identical, including the
+REMOVE-re-add quirk steps; the whole chain then cross-decoded
+through BOTH decoders (TS decodePatches and the R-7 Rust engine)
+with identical states at every step, each status judged by the
+independent Node-crypto HMAC oracle from the Phase 8 harness; a
+combined multi-mutation patch assembled from the chain's singles
+(combinePatches-style, harness-computed patch MAC) decoded
+identically by both; a Rust-encoded patch under a fresh IV applied
+cleanly by the TS decoder, landing exactly on the encoder's state
+(and by the Rust decoder likewise); missing key on both sides;
+routing stats; no key material in the result surface.
+
+Bench (`bench/appstate-encode-bench.mjs`, median-of-3, chained
+single-mutation encodes with the state threaded — the production
+shape): 10 mutations: TS 2.3 ms vs Rust 0.9 ms (**2.56x**); 500:
+TS 60.0 ms vs Rust 415.5 ms (**0.14x**); 3000: TS 3616 ms vs Rust
+16814 ms (**0.22x**). The large-chain loss was root-caused, not
+shrugged at: the stateless frame carries the WHOLE LTHashState per
+crossing, and encode crosses once per single mutation (decode
+amortizes the same transit over a whole patch). Both sides are
+O(state) per encode — TS also degrades (8338 -> 830 enc/s from
+the 500- to the 3000-chain) on its own per-call map copies — but
+the bridge pays per-entry string conversion (base64/JSON) on both
+sides of the crossing where TS pays shallow object spreads; a raw
+native call on a prebuilt 256-entry frame measures ~0.49 ms of
+the ~0.87 ms bridge total, the rest being the JS-side
+conversions. Probing note, recorded for honesty: an early probe
+seemed to show the cost plateauing at ~256 entries — that was
+the probe's own artifact (its synthetic value MACs,
+`Buffer.alloc(32, i & 0xff)`, collide after 256 distinct keys, so
+its maps never grew past 256); the chained bench's maps grow
+genuinely and its numbers are the real ones. No algorithmic
+defect was found in the new code (every pass is O(n) in the
+state, mix/finish O(1) per mutation); the deficit is the frame
+economics Phase 8 already documented for its own margins, priced
+per-mutation here instead of per-patch. Per-action latency (the
+production encode trigger — a user archives/pins/mutes) stays in
+the 0.06–1 ms band across realistic state sizes; the throughput
+loss is a bulk-chaining property, on the record in
+native/README.md. Making the encoder stateful to erase it would
+break the Phase 8 stateless discipline (no un-acked Rust-side
+state; TS store is the source of truth, §12) and is not a
+tidy-up-sized change — it is named here as the known price, not
+hidden.
+
+Verification (fresh, this task): appstate encode parity **77/77**;
+appstate parity **91/91**; history parity **26/26**; codec parity
+**243/243** + codec routing; noise interop **all passed**; proto
+parity **620/620** + proto routing; signal interop **19/19** +
+signal state **4/4**; media parity **10 groups**; Task 1 smoke
+**all passed**; cargo release build **zero warnings**;
+`npm run build` exit 0; full jest **505/505 tests, 36/36
+suites**. (media-parity and signal-state run with their module
+flags unset, per their flag-off contracts — same invocation note
+as Phase 8.)
+
+Shortcomings named, not hidden: (1) The chained-encode throughput
+economics above — measured, root-caused, recorded in
+native/README.md; not a correctness gap, and the fix (a stateful
+encoder session) is an architecture change outside this tidy-up.
+(2) Real outgoing-patch traffic remains unmeasurable without a
+live account; all fixtures are synthetic through the TS pipeline
+itself, same as Phase 8. Nothing else outstanding: the Phase 8
+shortcoming list now stands at its items (2)–(4) only (nested
+SyncActionData framing surfaces via protobufjs on the TS side;
+externalMutations are the caller's to merge; live-account
+measurement) — item (1), the unported encoder, is closed by this
+task.
+
+## Not done / next
+
+- No push performed (main agent pushes via GitHub API after review).
+- R-7 is now complete on both sides: decode/apply engine (Phase 8)
+  and outgoing patch encoding (this tidy-up), both
+  equivalence-proven against the TS pipeline. Remaining per
+  design: R-8 compression utilities, then Phase 9 load/leak
+  testing and Phase 10 rollout.
