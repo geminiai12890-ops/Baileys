@@ -34,10 +34,10 @@
 //! never recurses into message content (nesting depth is fixed by
 //! the field walk, so deeply nested payloads cannot stack-overflow).
 
-use flate2::{Decompress, FlushDecompress, Status};
+use crate::codecutil::ZlibDecompressor;
 use std::collections::VecDeque;
 
-pub const DEFAULT_MAX_INFLATED_BYTES: u64 = 256 * 1024 * 1024;
+pub use crate::codecutil::DEFAULT_MAX_INFLATED_BYTES;
 pub const DEFAULT_BATCH_MAX_RECORDS: usize = 500;
 pub const DEFAULT_BATCH_MAX_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -68,7 +68,7 @@ struct Record {
 }
 
 pub struct HistorySession {
-    decompress: Decompress,
+    decompress: ZlibDecompressor,
     inflate_ended: bool,
     total_inflated: u64,
     max_inflated: u64,
@@ -102,7 +102,7 @@ impl HistorySession {
         queue_max_bytes: usize,
     ) -> Self {
         HistorySession {
-            decompress: Decompress::new(true),
+            decompress: ZlibDecompressor::new(),
             inflate_ended: false,
             total_inflated: 0,
             max_inflated: if max_inflated == 0 {
@@ -174,14 +174,10 @@ impl HistorySession {
         let mut input = chunk;
         let mut out = vec![0u8; 64 * 1024];
         loop {
-            let before_in = self.decompress.total_in();
-            let before_out = self.decompress.total_out();
-            let status = self
+            let (consumed, produced, stream_end) = self
                 .decompress
-                .decompress(input, &mut out, FlushDecompress::None)
+                .run(input, &mut out, false)
                 .map_err(|e| format!("HISTORY_INFLATE: {e}"))?;
-            let consumed = (self.decompress.total_in() - before_in) as usize;
-            let produced = (self.decompress.total_out() - before_out) as usize;
             input = &input[consumed..];
             if produced > 0 {
                 self.total_inflated += produced as u64;
@@ -194,7 +190,7 @@ impl HistorySession {
                 self.pending.extend_from_slice(&out[..produced]);
                 self.parse_available()?;
             }
-            if status == Status::StreamEnd {
+            if stream_end {
                 self.inflate_ended = true;
                 break;
             }
@@ -226,12 +222,10 @@ impl HistorySession {
         if !self.inflate_ended {
             let mut out = vec![0u8; 64 * 1024];
             loop {
-                let before_out = self.decompress.total_out();
-                let status = self
+                let (_consumed, produced, stream_end) = self
                     .decompress
-                    .decompress(&[], &mut out, FlushDecompress::Finish)
+                    .run(&[], &mut out, true)
                     .map_err(|e| format!("HISTORY_INFLATE: {e}"))?;
-                let produced = (self.decompress.total_out() - before_out) as usize;
                 if produced > 0 {
                     self.total_inflated += produced as u64;
                     if self.total_inflated > self.max_inflated {
@@ -243,7 +237,7 @@ impl HistorySession {
                     self.pending.extend_from_slice(&out[..produced]);
                     self.parse_available()?;
                 }
-                if status == Status::StreamEnd {
+                if stream_end {
                     self.inflate_ended = true;
                     break;
                 }

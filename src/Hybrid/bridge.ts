@@ -110,6 +110,13 @@ type NativeCoreBindings = {
 	appStateSnapshotSize?: (input: Buffer) => number
 	appStateEncodePatchInto?: (input: Buffer, out: Buffer) => number
 	appStateEncodePatchSize?: (input: Buffer) => number
+	compressionInflateBegin?: (id: bigint, format: string, maxOutputBytes: number) => bigint
+	compressionDeflateBegin?: (id: bigint, format: string, level: number) => bigint
+	compressionInflateUpdateInto?: (id: bigint, session: bigint, chunk: Buffer, out: Buffer) => number
+	compressionDeflateUpdateInto?: (id: bigint, session: bigint, chunk: Buffer, out: Buffer) => number
+	compressionInflateFinishInto?: (id: bigint, session: bigint, out: Buffer) => number
+	compressionDeflateFinishInto?: (id: bigint, session: bigint, out: Buffer) => number
+	compressionSessionDestroy?: (id: bigint, session: bigint) => boolean
 }
 
 let cachedNative: NativeCoreBindings | null | undefined
@@ -2982,3 +2989,314 @@ export const encodeAppStatePatchHybrid = (input: AppStateEncodeInput): AppStateE
 		valueMac: parsed.valueMac ? Buffer.from(parsed.valueMac, 'base64') : null
 	}
 }
+
+// ---------------------------------------------------------------------------
+// R-8: compression utilities — streaming zlib/gzip inflate + deflate
+// in Rust (native/src/codecutil.rs, on the flate2 crate already in
+// the tree from R-6; the zlib half shares its streaming core with
+// the R-6 history processor, so the two paths cannot drift).
+//
+// Why this module exists (the Phase 9 audit, recorded in
+// IMPLEMENTATION_LOG): production src/ contains NO synchronous zlib
+// calls — the remaining Node zlib uses are the async callback
+// `inflate` in WABinary/decode.ts (every compressed stanza on the
+// connection path) and Utils/history.ts (async callback for the
+// inline bootstrap payload + a createInflate stream for downloaded
+// history), and the streaming decoders in Utils/link-preview.ts
+// (gzip/deflate content-encodings on the HTTP feature path). Those
+// async calls do not block the loop the way inflateSync does, but
+// they still run a general-purpose JS-facing pipeline per call; the
+// Rust replacement below is what the rollout/wiring phase switches
+// those call sites to. Until then no call sites are rewired.
+//
+// - Formats: 'zlib' (RFC 1950 — WABinary + history) and 'gzip'
+//   (RFC 1952 — link-preview). Raw DEFLATE is not offered: the audit
+//   found no raw call site in src/, and an unused format surface is
+//   attack surface without a consumer.
+// - Inflate carries a hard cap on total inflated bytes per stream
+//   (default 256 MiB, the R-6 zip-bomb guard value): crossing it
+//   throws COMPRESSION_TOO_LARGE, never a partial result.
+// - Verdicts (COMPRESSION_INFLATE / COMPRESSION_DEFLATE /
+//   COMPRESSION_TOO_LARGE / COMPRESSION_STATE) are thrown, never
+//   masked by a fallback — the fallback decision is made before a
+//   stream starts, never mid-stream (R-3/R-4/R-5 precedent).
+// - Streams are synchronous per chunk (one native call per update,
+//   like R-5's media sessions): the chunk the caller feeds is the
+//   unit of work, so a caller that feeds bounded chunks and yields
+//   between them bounds its own event-loop segments. The one-shot
+//   helpers below are async and yield between 64 KiB feed slices
+//   for exactly that reason (the R-6 history discipline).
+// - Gated by BAILEYS_HYBRID_COMPRESSION=1, default off: creators and
+//   one-shot helpers return null when disabled, and the caller then
+//   uses Node zlib.
+// ---------------------------------------------------------------------------
+
+export type CompressionFormat = 'zlib' | 'gzip'
+
+export type CompressionOptions = {
+	/**
+	 * Inflate only: hard cap on total inflated bytes for the stream.
+	 * 0/omitted = the Rust default (256 MiB, the R-6 guard value).
+	 */
+	maxOutputBytes?: number
+	/** Deflate only: compression level 0..9 (or -1 for the zlib default, mapped to 6). Default 6. */
+	level?: number
+}
+
+export type HybridCompressionStream = {
+	readonly format: CompressionFormat
+	/** Feed one chunk; returns the output produced by this chunk (possibly empty). */
+	update: (chunk: Uint8Array) => Buffer
+	/** Finish the stream; returns the final output. Throws the stream's verdict on failure. */
+	finish: () => Buffer
+	/** Destroy the stream without finishing. True when a live stream was destroyed. */
+	destroy: () => boolean
+}
+
+export type CompressionRoutingStats = {
+	rustCompresses: number
+	rustDecompresses: number
+	nullReturns: number
+}
+
+const compressionStats: CompressionRoutingStats = { rustCompresses: 0, rustDecompresses: 0, nullReturns: 0 }
+
+export const getCompressionRoutingStats = (): CompressionRoutingStats => ({ ...compressionStats })
+
+export const resetCompressionRoutingStats = (): void => {
+	compressionStats.rustCompresses = 0
+	compressionStats.rustDecompresses = 0
+	compressionStats.nullReturns = 0
+}
+
+const compressionNative = (): NativeCoreBindings | null => {
+	if (process.env.BAILEYS_HYBRID_COMPRESSION !== '1' || !isNativeAvailable()) {
+		return null
+	}
+
+	return loadNative()
+}
+
+const checkCompressionFormat = (format: CompressionFormat): void => {
+	if (format !== 'zlib' && format !== 'gzip') {
+		throw new Error(`COMPRESSION_BAD_INPUT: unknown compression format '${format}' (expected 'zlib' or 'gzip')`)
+	}
+}
+
+type CompressionSessionHandle = {
+	coreId: bigint
+	sessionId: bigint
+	native: NativeCoreBindings
+	callIntoSession: (fn: (out: Buffer) => number, estimate: number) => Buffer
+	destroy: () => boolean
+}
+
+const createCompressionSession = (
+	kind: 'inflate' | 'deflate',
+	format: CompressionFormat,
+	options: CompressionOptions
+): CompressionSessionHandle | null => {
+	const native = compressionNative()
+	if (
+		!native?.compressionInflateBegin ||
+		!native?.compressionDeflateBegin ||
+		!native?.compressionSessionDestroy ||
+		!native?.noisePendingSize
+	) {
+		compressionStats.nullReturns++
+		return null
+	}
+
+	checkCompressionFormat(format)
+	const coreId = native.createCore()
+	try {
+		let sessionId: bigint
+		if (kind === 'inflate') {
+			const maxOutputBytes = options.maxOutputBytes ?? 0
+			if (!Number.isInteger(maxOutputBytes) || maxOutputBytes < 0 || maxOutputBytes > 0xffffffff) {
+				throw new Error('COMPRESSION_BAD_INPUT: maxOutputBytes must be a u32 (0 = the 256 MiB default)')
+			}
+
+			sessionId = native.compressionInflateBegin!(coreId, format, maxOutputBytes)
+		} else {
+			const level = options.level === undefined || options.level === -1 ? 6 : options.level
+			if (!Number.isInteger(level) || level < 0 || level > 9) {
+				throw new Error('COMPRESSION_BAD_INPUT: level must be an integer in 0..=9 (or -1 for the default)')
+			}
+
+			sessionId = native.compressionDeflateBegin!(coreId, format, level)
+		}
+
+		// Stateful ops cannot be re-run for sizing: a too-small buffer
+		// stashes the result in the core and the retry of the same
+		// call serves it verbatim (the R-2/R-5 pending discipline,
+		// reported by the shared noisePendingSize export).
+		const callIntoSession = (fn: (out: Buffer) => number, estimate: number): Buffer => {
+			let out = Buffer.allocUnsafe(Math.max(estimate, 64))
+			let written = fn(out)
+			if (written === 0) {
+				const size = native.noisePendingSize!(coreId)
+				if (size) {
+					out = Buffer.allocUnsafe(size)
+					written = fn(out)
+					if (written === 0) {
+						throw new Error('compression session op retry still reports a too-small buffer')
+					}
+				}
+				// No stash: a streaming update legitimately produced no
+				// output yet (the codec is holding a partial block).
+			}
+
+			return Buffer.from(out.subarray(0, written))
+		}
+		let destroyed = false
+		return {
+			coreId,
+			sessionId,
+			native,
+			callIntoSession,
+			destroy: () => {
+				if (destroyed) {
+					return false
+				}
+
+				destroyed = true
+				try {
+					native.compressionSessionDestroy!(coreId, sessionId)
+				} catch {
+					// the session may already be consumed by finish()
+				}
+
+				return native.destroyCore(coreId)
+			}
+		}
+	} catch (e) {
+		native.destroyCore(coreId)
+		throw e
+	}
+}
+
+const createCompressionStream = (
+	kind: 'inflate' | 'deflate',
+	format: CompressionFormat,
+	options: CompressionOptions
+): HybridCompressionStream | null => {
+	const handle = createCompressionSession(kind, format, options)
+	if (!handle) {
+		return null
+	}
+
+	const { native, coreId, sessionId } = handle
+	const updateInto =
+		kind === 'inflate' ? native.compressionInflateUpdateInto! : native.compressionDeflateUpdateInto!
+	const finishInto =
+		kind === 'inflate' ? native.compressionInflateFinishInto! : native.compressionDeflateFinishInto!
+	let finished = false
+	return {
+		format,
+		update: chunk => {
+			if (finished) {
+				throw new Error('COMPRESSION_STATE: compression stream already finished')
+			}
+
+			const data = asMediaBuffer(chunk)
+			if (kind === 'inflate') {
+				compressionStats.rustDecompresses++
+			} else {
+				compressionStats.rustCompresses++
+			}
+
+			return handle.callIntoSession(out => updateInto(coreId, sessionId, data, out), 64 * 1024)
+		},
+		finish: () => {
+			if (finished) {
+				throw new Error('COMPRESSION_STATE: compression stream already finished')
+			}
+
+			finished = true
+			try {
+				return handle.callIntoSession(out => finishInto(coreId, sessionId, out), 64 * 1024)
+			} finally {
+				handle.destroy()
+			}
+		},
+		destroy: () => handle.destroy()
+	}
+}
+
+/** Create a streaming compressor through Rust, or null when the module is disabled. */
+export const createCompressorHybrid = (
+	format: CompressionFormat = 'zlib',
+	options: CompressionOptions = {}
+): HybridCompressionStream | null => createCompressionStream('deflate', format, options)
+
+/** Create a streaming decompressor through Rust, or null when the module is disabled. */
+export const createDecompressorHybrid = (
+	format: CompressionFormat = 'zlib',
+	options: CompressionOptions = {}
+): HybridCompressionStream | null => createCompressionStream('inflate', format, options)
+
+const COMPRESSION_FEED_SLICE = 64 * 1024
+// Deflate output per slice is bounded by the slice itself (compressed
+// data never exceeds the input by more than stored-block overhead),
+// so deflate can feed in larger slices and pay fewer crossings: at
+// 64 KiB slices the crossing overhead measured ~20% of deflate wall
+// time on a 16 MB payload. Inflate keeps 64 KiB compressed slices —
+// one such slice can expand to megabytes, and the slice is the
+// event-loop segment bound.
+const COMPRESSION_DEFLATE_FEED_SLICE = 256 * 1024
+
+const runOneShotCompression = async (
+	kind: 'inflate' | 'deflate',
+	data: Uint8Array,
+	format: CompressionFormat,
+	options: CompressionOptions
+): Promise<Buffer | null> => {
+	const stream = createCompressionStream(kind, format, options)
+	if (!stream) {
+		return null
+	}
+
+	const slice = kind === 'deflate' ? COMPRESSION_DEFLATE_FEED_SLICE : COMPRESSION_FEED_SLICE
+	const input = asMediaBuffer(data)
+	const parts: Buffer[] = []
+	try {
+		for (let off = 0; off < input.length; off += slice) {
+			parts.push(stream.update(input.subarray(off, Math.min(off + slice, input.length))))
+			// Yield between feed slices: a one-shot call over a large
+			// buffer must not become the event-loop block this module
+			// exists to remove (the R-6 history discipline).
+			await yieldTurn()
+		}
+
+		parts.push(stream.finish())
+	} catch (e) {
+		stream.destroy()
+		throw e
+	}
+
+	return Buffer.concat(parts)
+}
+
+/**
+ * Compress a whole buffer through Rust (streaming internally, in
+ * 64 KiB feed slices, yielding between them). Returns null when the
+ * module is disabled — the caller then uses Node zlib.
+ */
+export const compressHybrid = async (
+	data: Uint8Array,
+	format: CompressionFormat = 'zlib',
+	options: CompressionOptions = {}
+): Promise<Buffer | null> => runOneShotCompression('deflate', data, format, options)
+
+/**
+ * Decompress a whole buffer through Rust (streaming internally, in
+ * 64 KiB feed slices, yielding between them). The inflated-bytes cap
+ * applies (options.maxOutputBytes; default 256 MiB). Returns null
+ * when the module is disabled — the caller then uses Node zlib.
+ */
+export const decompressHybrid = async (
+	data: Uint8Array,
+	format: CompressionFormat = 'zlib',
+	options: CompressionOptions = {}
+): Promise<Buffer | null> => runOneShotCompression('inflate', data, format, options)

@@ -8,6 +8,7 @@
 
 mod appstate;
 mod codec;
+mod codecutil;
 mod history;
 mod media;
 mod noise;
@@ -31,6 +32,8 @@ struct ConnectionCore {
     media_sessions: std::collections::HashMap<u64, media::MediaSession>,
     /// R-6 history-sync processors, keyed by a session id handed to TS.
     history_sessions: std::collections::HashMap<u64, history::HistorySession>,
+    /// R-8 compression streams, keyed by a session id handed to TS.
+    compression_sessions: std::collections::HashMap<u64, codecutil::CompressionSession>,
     /// Output of a stateful noise op whose caller buffer was too small
     /// (see `noise_into`). Stateful ops cannot be re-run for sizing —
     /// their counters advance — so the result is stashed here and the
@@ -91,6 +94,7 @@ pub fn create_core() -> Result<u64> {
                 signal: None,
                 media_sessions: std::collections::HashMap::new(),
                 history_sessions: std::collections::HashMap::new(),
+                compression_sessions: std::collections::HashMap::new(),
                 pending: None,
             },
         );
@@ -308,6 +312,10 @@ const PENDING_MEDIA_DEC_UPDATE: u8 = 8;
 const PENDING_MEDIA_ENC_FINISH: u8 = 9;
 const PENDING_MEDIA_DEC_FINISH: u8 = 10;
 const PENDING_HISTORY_BATCH: u8 = 11;
+const PENDING_COMPRESSION_INFLATE_UPDATE: u8 = 12;
+const PENDING_COMPRESSION_DEFLATE_UPDATE: u8 = 13;
+const PENDING_COMPRESSION_INFLATE_FINISH: u8 = 14;
+const PENDING_COMPRESSION_DEFLATE_FINISH: u8 = 15;
 
 fn pending_kind_name(kind: u8) -> &'static str {
     match kind {
@@ -322,6 +330,10 @@ fn pending_kind_name(kind: u8) -> &'static str {
         PENDING_MEDIA_ENC_FINISH => "mediaEncryptFinish",
         PENDING_MEDIA_DEC_FINISH => "mediaDecryptFinish",
         PENDING_HISTORY_BATCH => "historyNextBatch",
+        PENDING_COMPRESSION_INFLATE_UPDATE => "compressionInflateUpdate",
+        PENDING_COMPRESSION_DEFLATE_UPDATE => "compressionDeflateUpdate",
+        PENDING_COMPRESSION_INFLATE_FINISH => "compressionInflateFinish",
+        PENDING_COMPRESSION_DEFLATE_FINISH => "compressionDeflateFinish",
         _ => "unknown",
     }
 }
@@ -1185,5 +1197,190 @@ pub fn app_state_encode_patch_size(input: Buffer) -> Result<u32> {
     guard(move || {
         let envelope = appstate::run_encode_patch(&input).map_err(Error::from_reason)?;
         Ok(envelope.len() as u32)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// R-8: compression streams (see native/src/codecutil.rs). Sessions
+// live in the core keyed by a session id; byte-producing ops follow
+// the shared stash discipline (run once, stash on a too-small caller
+// buffer, the retry of the same op serves the stash verbatim, a
+// different op against a pending stash is a structured
+// COMPRESSION_PENDING_MISMATCH error). Inflate verdicts
+// (COMPRESSION_INFLATE / COMPRESSION_TOO_LARGE) are thrown, never
+// written into an output buffer.
+// ---------------------------------------------------------------------------
+
+fn compression_begin(id: u64, session: codecutil::CompressionSession) -> Result<u64> {
+    let session_id = next_id();
+    let mut cores = lock_registry();
+    match cores.get_mut(&id) {
+        Some(core) => {
+            core.compression_sessions.insert(session_id, session);
+            Ok(session_id)
+        }
+        None => Err(Error::from_reason(format!(
+            "CORE_NOT_FOUND: no live core with id {id}"
+        ))),
+    }
+}
+
+#[napi]
+pub fn compression_inflate_begin(
+    id: BigInt,
+    format: String,
+    max_output_bytes: u32,
+) -> Result<u64> {
+    let id = id.get_u64().1;
+    guard(move || {
+        let format = codecutil::CompressionFormat::parse(&format).map_err(Error::from_reason)?;
+        compression_begin(
+            id,
+            codecutil::CompressionSession::new_inflate(format, max_output_bytes as u64),
+        )
+    })
+}
+
+#[napi]
+pub fn compression_deflate_begin(id: BigInt, format: String, level: u32) -> Result<u64> {
+    let id = id.get_u64().1;
+    guard(move || {
+        let format = codecutil::CompressionFormat::parse(&format).map_err(Error::from_reason)?;
+        let session = codecutil::CompressionSession::new_deflate(format, level)
+            .map_err(Error::from_reason)?;
+        compression_begin(id, session)
+    })
+}
+
+fn compression_into(
+    id: u64,
+    session: u64,
+    kind: u8,
+    chunk: Option<&[u8]>,
+    out: &mut [u8],
+) -> Result<u32> {
+    let mut cores = lock_registry();
+    let core = match cores.get_mut(&id) {
+        Some(core) => core,
+        None => {
+            return Err(Error::from_reason(format!(
+                "CORE_NOT_FOUND: no live core with id {id}"
+            )))
+        }
+    };
+    if let Some(pending) = &core.pending {
+        if pending.kind != kind {
+            return Err(Error::from_reason(format!(
+                "COMPRESSION_PENDING_MISMATCH: core {} holds {} bytes of unconsumed {} output; \
+                 drain it (noisePendingSize + retry of that op) before calling {}",
+                core.id,
+                pending.data.len(),
+                pending_kind_name(pending.kind),
+                pending_kind_name(kind)
+            )));
+        }
+        if out.len() < pending.data.len() {
+            return Ok(0);
+        }
+        let pending = core.pending.take().expect("pending checked above");
+        out[..pending.data.len()].copy_from_slice(&pending.data);
+        return Ok(pending.data.len() as u32);
+    }
+    let (data, finished) = {
+        let state = match core.compression_sessions.get_mut(&session) {
+            Some(state) => state,
+            None => {
+                return Err(Error::from_reason(format!(
+                    "COMPRESSION_SESSION_NOT_FOUND: core {id} has no compression session {session}"
+                )))
+            }
+        };
+        let data = match chunk {
+            Some(chunk) => state.update(chunk),
+            None => state.finish(),
+        }
+        .map_err(Error::from_reason)?;
+        (data, state.is_finished())
+    };
+    if finished {
+        core.compression_sessions.remove(&session);
+    }
+    Ok(stash_or_write(core, kind, out, data))
+}
+
+#[napi]
+pub fn compression_inflate_update_into(
+    id: BigInt,
+    session: BigInt,
+    chunk: Buffer,
+    out: Buffer,
+) -> Result<u32> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        compression_into(
+            id,
+            session,
+            PENDING_COMPRESSION_INFLATE_UPDATE,
+            Some(&chunk),
+            &mut out,
+        )
+    })
+}
+
+#[napi]
+pub fn compression_deflate_update_into(
+    id: BigInt,
+    session: BigInt,
+    chunk: Buffer,
+    out: Buffer,
+) -> Result<u32> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        compression_into(
+            id,
+            session,
+            PENDING_COMPRESSION_DEFLATE_UPDATE,
+            Some(&chunk),
+            &mut out,
+        )
+    })
+}
+
+#[napi]
+pub fn compression_inflate_finish_into(id: BigInt, session: BigInt, out: Buffer) -> Result<u32> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        compression_into(id, session, PENDING_COMPRESSION_INFLATE_FINISH, None, &mut out)
+    })
+}
+
+#[napi]
+pub fn compression_deflate_finish_into(id: BigInt, session: BigInt, out: Buffer) -> Result<u32> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut out = out;
+        compression_into(id, session, PENDING_COMPRESSION_DEFLATE_FINISH, None, &mut out)
+    })
+}
+
+#[napi]
+pub fn compression_session_destroy(id: BigInt, session: BigInt) -> Result<bool> {
+    let id = id.get_u64().1;
+    let session = session.get_u64().1;
+    guard(move || {
+        let mut cores = lock_registry();
+        match cores.get_mut(&id) {
+            Some(core) => Ok(core.compression_sessions.remove(&session).is_some()),
+            None => Err(Error::from_reason(format!(
+                "CORE_NOT_FOUND: no live core with id {id}"
+            ))),
+        }
     })
 }

@@ -1501,3 +1501,194 @@ task.
   equivalence-proven against the TS pipeline. Remaining per
   design: R-8 compression utilities, then Phase 9 load/leak
   testing and Phase 10 rollout.
+
+## Phase 9 — R-8 compression utilities in Rust
+
+Date: 2026-12-05. Skills applied: executing-plans (this log entry
+is the plan record), test-driven-development (the parity harness
+was written and watched failing on the missing bridge exports
+before any implementation), systematic-debugging (the event-loop
+probe's false 0 ms reading root-caused to clearing the interval
+before the delayed macrotask could fire; the gzip low-level
+compressor spike disproved before adapters were chosen),
+verification-before-completion (the full fresh run below, after
+the final build).
+
+### The audit (a deliverable of this phase)
+
+Every zlib use in production `src/`, found by grep for
+`zlib|inflate|deflate|gunzip|gzip|brotli|createInflate|createDeflate`
+over `src/` and read in context:
+
+| Site | API | Sync? | Path |
+| --- | --- | --- | --- |
+| `src/WABinary/decode.ts:2,7,11` (`decompressingIfRequired`, called by `decodeBinaryNode` line 306) | callback `inflate`, promisified | no | **connection hot path** — every compressed stanza; caller `src/Utils/noise-handler.ts:247` |
+| `src/Utils/history.ts:3,13` (line 149) | callback `inflate`, promisified | no | history hot path — inline bootstrap payload |
+| `src/Utils/history.ts:37` (`downloadHistory`) | `createInflate()` stream piped from the download | no | history hot path — downloaded history blob; callers `src/Utils/process-message.ts:399` |
+| `src/Utils/link-preview.ts:7,156-164` (`createDecoder`/`decodeBody`) | `createGunzip()`, `createInflate()`, `createBrotliDecompress()` streams | no | feature/cold path — HTTP content-encoding on link-preview fetches during message send |
+| `src/__tests__/Utils/link-preview.test.ts:7,278,293` | `deflateSync`, `gzipSync` | yes | **test-only** fixture generation |
+
+Media paths: no zlib anywhere. **Conclusion: there are zero
+synchronous zlib calls in production `src/`** — the design's
+verification line for R-8 ("no synchronous zlib left on the
+connection path") is already satisfied by the codebase; what was
+missing is the Rust replacement, which this phase provides
+bridge-gated for each hot-path use. (Bench/parity harnesses
+outside `src/` use `inflateSync`/`deflateSync` as reference
+oracles — not production.)
+
+### Wiring list for the rollout phase (precise)
+
+No call sites were rewired in this phase (the project pattern).
+When wiring happens, switch exactly these:
+
+1. `src/WABinary/decode.ts` `decompressingIfRequired`: the
+   promisified `inflate` → bridge `decompressHybrid(node bytes,
+   'zlib')` (async already; signature-compatible shape). Note
+   R-6's processor already supersedes the history *download* path
+   when `BAILEYS_HYBRID_HISTORY=1`.
+2. `src/Utils/history.ts` line 149 (inline payload `inflate`) →
+   `decompressHybrid(payload, 'zlib')`; and `downloadHistory`'s
+   `createInflate` pipeline (line 37) → `createDecompressorHybrid
+   ('zlib')` where the R-6 end-to-end path is not in use.
+3. `src/Utils/link-preview.ts` `createDecoder`: the `gzip` /
+   `x-gzip` branch → `createDecompressorHybrid('gzip')`, the
+   `deflate` branch → `createDecompressorHybrid('zlib')`. The
+   `br` (brotli) branch **stays on Node** — brotli is not a zlib
+   format and is out of codecutil's scope.
+4. Nothing else: no other production call site uses zlib.
+
+### What was built
+
+- `native/src/codecutil.rs`: streaming inflate + deflate for the
+  two formats with real call sites — `zlib` (RFC 1950) and `gzip`
+  (RFC 1952). Raw DEFLATE is deliberately not offered (no call
+  site; recorded in native/README.md). On flate2 (already in the
+  tree from R-6 — **no library added**): zlib runs on the
+  low-level `Compress`/`Decompress`; gzip runs on flate2's
+  read/write adapters (`GzEncoder`/`GzDecoder`) because a spike
+  proved the low-level gzip entry points
+  (`Compress::new_gzip`/`Decompress::new_gzip`) do not exist with
+  the default miniz_oxide backend (compile error, checked before
+  designing around it). Sessions are poison-on-error, carry a
+  hard inflated-bytes cap (default **256 MiB** — the R-6 guard
+  value, now a shared constant), and produce structured verdicts:
+  `COMPRESSION_INFLATE`, `COMPRESSION_DEFLATE`,
+  `COMPRESSION_TOO_LARGE`, `COMPRESSION_STATE`,
+  `COMPRESSION_BAD_INPUT`.
+- **R-6 refactored onto the shared core, behaviour preserved:**
+  the streaming zlib core inside codecutil (`ZlibDecompressor`:
+  64 KiB scratch steps, total_in/total_out accounting, StreamEnd
+  tracking, backend error strings passed through for the caller
+  to prefix) is the exact code history.rs ran inline before;
+  history.rs now drives that type and re-exports the shared cap
+  constant. Proof: history parity **26/26** unchanged, including
+  the bomb-cap and backpressure verdicts.
+- lib.rs: sessions live in the core
+  (`compression_sessions`), byte-producing ops follow the shared
+  stash discipline (pending kinds 12–15,
+  `COMPRESSION_PENDING_MISMATCH` on a mixed retry) exactly like
+  R-5's media sessions.
+- Bridge (`src/Hybrid/bridge.ts`): gated by
+  `BAILEYS_HYBRID_COMPRESSION=1`, default off. Streaming
+  `createCompressorHybrid` / `createDecompressorHybrid`
+  (`{ update, finish, destroy }`, synchronous per chunk — the fed
+  chunk is the event-loop segment bound, the R-5 discipline) and
+  async one-shots `compressHybrid` / `decompressHybrid` that feed
+  in slices (64 KiB inflate / 256 KiB deflate) and yield between
+  them (the R-6 discipline). Routing stats
+  (`rustCompresses`/`rustDecompresses`/`nullReturns`) with
+  get/reset. Verdicts thrown, never masked by fallback; the
+  fallback decision is made before a stream starts.
+
+### Parity (TDD: harness first, watched failing on the missing exports)
+
+`native/compression-parity.test.mjs`, **55/55**: cross-
+implementation both directions (Rust compress → Node inflate and
+Node compress → Rust inflate — byte-identical compressed output
+is *not* required and does not hold across DEFLATE
+implementations; decompressed equality + cross-compat is, and
+holds) and Rust round trips, for zlib and gzip at 0 B / 1 B /
+100 B / 64 KiB / 1 MiB, zlib also at 16 MB; streaming at 1-byte
+dribble and seeded-random chunk boundaries both directions;
+corrupt body, truncated stream, bad gzip CRC, garbage input →
+`COMPRESSION_INFLATE`; a seeded bomb over a 1 MiB cap →
+`COMPRESSION_TOO_LARGE` (one-shot and streaming), the same bomb
+under the default cap decompresses fully; update-after-finish
+throws; destroy semantics; flag-off null contract ×4 + stats.
+
+### Bench (`bench/compression-bench.mjs`, median-of-3, this VM)
+
+Raw-bytes throughput, MB/s:
+
+| size | op | Node sync | Node async | Rust bridge |
+| --- | --- | --- | --- | --- |
+| 64 KiB | deflate | 70.0 | 65.0 | 48.1 |
+| 64 KiB | inflate | 439.2 | 219.3 | 241.0 |
+| 1 MiB | deflate | 62.1 | 58.6 | 37.3 |
+| 1 MiB | inflate | 802.6 | 250.0 | 323.6 |
+| 16 MiB | deflate | 62.8 | 60.2 | 32.0 |
+| 16 MiB | inflate | 482.3 | 351.9 | 463.2 |
+
+Event-loop probe (16 MiB inflate, 5 ms timer, worst drift,
+median of 3): **Node `inflateSync` 23 ms (runs 16, 23, 65) vs
+Rust bridge one-shot 1 ms (runs 1, 1, 1)** — the unblocking the
+module exists for, measured. (The probe itself was debugged
+in-phase: its first version reported 0 ms for the sync path
+because it cleared the interval before the delayed callback — a
+macrotask — could record the drift; it now waits 30 ms after the
+operation before clearing.)
+
+Reading the throughput honestly: inflate beats Node *async* zlib
+at every size (1.10×/1.29×/1.32×) and runs 0.40–0.96× of Node
+*sync* (which blocks the loop for the whole operation — the
+probe quantifies what that costs). **Deflate loses to both**
+(0.51–0.69×): that is the miniz_oxide backend vs Node's C zlib,
+not bridge overhead — a stream probe at whole-input chunks
+measured the backend at ~0.65× and 64 KiB chunking at a further
+~20%, and the one-shot deflate feed slice was raised to 256 KiB
+in response (kept; it did not close the backend gap). No
+production call site compresses anything today, so the gap is
+recorded with its price: closing it means switching flate2's
+backend to a C zlib (zlib-ng), which also changes R-6's
+deliberately pure-Rust backend and its no-C-toolchain property —
+a cross-phase dependency decision, not taken unilaterally here.
+
+### Verification (fresh, after the final build)
+
+compression parity **55/55**; appstate parity **91/91** +
+appstate encode parity **77/77**; history parity **26/26** (the
+refactor proof); codec parity **243/243** + codec routing; noise
+interop **all passed**; proto parity **620/620** + proto routing;
+signal interop **19/19** + signal state **4/4**; media parity
+**10 groups**; Task 1 smoke **all passed**; cargo release build
+**zero warnings**; `npm run build` exit 0; full jest **505/505
+tests, 36/36 suites** (via `npm test` — bare `npx jest` lacks
+`--experimental-vm-modules` and fails suites on the WAProto ESM
+import; that invocation error was checked and is not a
+regression). media-parity and signal-state run with their module
+flags unset, per their flag-off contracts, as in prior phases.
+
+Shortcomings named, not hidden: (1) The deflate throughput gap
+above — measured, root-caused to the backend, priced, not chased
+(no production deflate caller exists). (2) The gzip path runs on
+flate2's write adapters with a sync-flush per update rather than
+the low-level state machine (which has no gzip entry points
+under miniz_oxide); parity incl. 1-byte dribble passes, but the
+adapter path allocates per update — acceptable for the
+link-preview-class cold path it serves, and recorded here rather
+than silently. (3) All fixtures are synthetic; real compressed
+stanza traffic is unmeasurable without a live account, same as
+every prior phase. Nothing else outstanding.
+
+## Not done / next
+
+- No push performed (main agent pushes via GitHub API after review).
+- R-8 is complete: the audit, the shared codecutil core (R-6 now
+  runs on it), the bridge-gated streams/one-shots, and the wiring
+  list above. All eight Rust modules of the design are now built.
+  Remaining per design: Phase 9 load/leak testing (50 accounts,
+  RSS/account and 10k-message heap gates — needs the load harness
+  and, for real traffic, a live account) and Phase 10 rollout
+  (per-module flag enablement + the call-site wiring listed
+  above).

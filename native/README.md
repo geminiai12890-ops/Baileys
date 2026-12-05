@@ -433,3 +433,62 @@ falls back to its inflating decoder.
   fallback), `node bench/codec-bench-rust.mjs` and
   `node bench/codec-decode-bench.mjs` (same methodology as
   `bench/BASELINE.md`).
+- R-8 (`src/codecutil.rs`): compression utilities — streaming
+  zlib/gzip inflate + deflate on flate2 (the crate R-6 already
+  adopted; no library added). The zlib streaming core
+  (`ZlibDecompressor`: 64 KiB scratch steps, total_in/total_out
+  accounting, StreamEnd tracking) is shared with R-6 — history.rs
+  drives the same type, so the history path and the generic path
+  cannot drift in how a zlib stream is run. Gated in TS by
+  `BAILEYS_HYBRID_COMPRESSION=1` (`createCompressorHybrid` /
+  `createDecompressorHybrid` / `compressHybrid` /
+  `decompressHybrid`), default off, Node-zlib fallback; no call
+  sites rewired. Proven by `native/compression-parity.test.mjs`
+  (55 checks: cross-implementation parity vs Node zlib in both
+  directions and both formats, 0 B–16 MB, 1-byte dribble and
+  random chunk boundaries, corrupt/truncated verdicts, the
+  inflated-bytes cap) and benched by
+  `bench/compression-bench.mjs`.
+
+## R-8 rulings worth knowing
+
+- **The audit found no synchronous zlib in production `src/`.**
+  The design's verification line ("no `inflateSync`/`deflateSync`
+  left on the connection path") is met by the codebase as-is: the
+  remaining Node zlib uses are the async callback `inflate` in
+  `src/WABinary/decode.ts` (every compressed stanza) and
+  `src/Utils/history.ts` (inline bootstrap payload + a
+  `createInflate` stream for downloaded history), and the
+  streaming decoders in `src/Utils/link-preview.ts`. The only
+  `*Sync` zlib calls in the repo are in
+  `src/__tests__/Utils/link-preview.test.ts` (fixture generation)
+  and in this project's own bench/parity harnesses (reference
+  oracles). The full inventory + the exact call sites the
+  rollout/wiring phase must switch are in IMPLEMENTATION_LOG
+  Phase 9.
+- **Raw DEFLATE is not offered.** The audit found no raw-format
+  call site in `src/`; an unused format surface is attack surface
+  without a consumer. `zlib` and `gzip` are the two formats with
+  real call sites (WABinary/history, link-preview).
+- **Inflate is hard-capped per stream** (default 256 MiB, the R-6
+  guard value, shared constant): crossing it throws
+  `COMPRESSION_TOO_LARGE` mid-stream, checked after every 64 KiB
+  scratch chunk — a bomb is stopped at the cap, never allocated
+  whole and never partially returned.
+- **Deflate through miniz_oxide is slower than Node's C zlib**
+  (measured 0.51–0.69× across 64 KB–16 MB); inflate beats Node
+  *async* zlib at every measured size (1.10–1.32×) and runs
+  0.40–0.96× of Node *sync*. No production call site compresses
+  anything today (deflate is utility surface for future callers),
+  so the gap is recorded, not chased: closing it means switching
+  flate2's backend from miniz_oxide to a C zlib (zlib-ng), which
+  would also change R-6's deliberately pure-Rust backend and its
+  no-C-toolchain property — a cross-phase dependency decision,
+  priced here for whoever wants to take it.
+- **The event-loop point is the async one-shot shape, and it is
+  measured, not asserted:** on a 16 MB inflate, a 5 ms timer's
+  worst drift was a median 23 ms under Node `inflateSync` vs
+  1 ms through the bridge one-shot (64 KiB feed slices, yields
+  between them). The per-chunk stream calls are synchronous —
+  the chunk the caller feeds is the segment bound, exactly as
+  with R-5's media sessions.
