@@ -2333,3 +2333,139 @@ the pairing path was found; no fix was applied.
 - No push performed (main agent pushes via GitHub API after review).
 - The live bisection needs Jev's environment; its outcome decides
   whether any follow-up phase exists at all.
+
+## Phase 13 — Prebuild SIGILL defect: static target features disabled runtime CPU detection
+
+### Defect report (live)
+
+Jev's production container (Pterodactyl, 1 GB, shared vCPU) crashed
+the whole Node process — "Illegal instruction (core dumped)",
+exit code 132 (SIGILL) — the first time an eval exercised the hybrid
+media path (`encryptMediaHybrid`). The codec module had run fine on
+the same machine minutes earlier (4,950 ops/s measured through Rust),
+and the connection/login tests had passed. Pattern: crash on first
+hybrid SHA/AES execution, never in the codec.
+
+### Root cause (confirmed at source and binary level)
+
+The Phase 12 linux-x64 prebuild was compiled with
+`target-cpu=x86-64-v2` **plus static
+`target-feature=+aes,+sha,+pclmulqdq`**. That combination silently
+disables the RustCrypto crates' runtime CPU detection:
+
+- `cpufeatures` 0.2.17's `__unless_target_features!` macro expands
+  the detection body to the **constant `true`** when all listed
+  features are compile-time enabled. sha2 0.10.9's dispatch checks
+  `"sha","sse2","ssse3","sse4.1"` — the v2 baseline supplies the
+  three SSE features and `+sha` supplied the last one, so the guard
+  compiled out entirely. Same mechanism in sha2 0.11.3, aes 0.8.4 /
+  0.9.4, and ghash (pclmulqdq).
+- Binary proof (old prebuild): **2,592 `sha256rnds2` instructions
+  inlined into 24 ordinary application functions** — media stream
+  finish, `media::hmac_init`, app-state patch/snapshot MACs, noise
+  `authenticate`, HKDF extract/expand, wacore-libsignal ratchet/MAC
+  functions — with no cpuid guard anywhere. First hybrid HMAC/AES
+  call on a CPU/hypervisor without SHA-NI faults. The codec contains
+  no SHA/AES, which is exactly why it was unaffected.
+- Entry points executing SHA-256/AES: **media** (HKDF/HMAC-SHA256,
+  AES-256-CBC — the crash site), **noise** (AES-256-GCM + GHASH,
+  SHA-256, HKDF), **signal** (HMAC-SHA256, AES via wacore-libsignal),
+  **appstate** (HMAC-SHA256, AES-CBC). Codec/proto/history/
+  compression use none. Static `+aes`/`+pclmulqdq` had to go too:
+  AES was never proven on Jev's CPU (his successful login may not
+  have used hybrid noise) and the same constant-true defect applied.
+- The defect was invisible in every local test because this VM's CPU
+  exposes both AES-NI and SHA-NI (`/proc/cpuinfo`: aes, sha_ni
+  present) — the unguarded instructions simply worked.
+
+### Fix and new baseline ruling (SUPERSEDES Phase 12's static-feature choice)
+
+Shipped prebuilds are now built with
+`RUSTFLAGS="-C target-cpu=x86-64-v2"` **only** — no static extension
+features, ever. The v2 baseline itself was already proven present on
+Jev's CPU (the old prebuild's v2-baseline codec code ran there).
+Hardware crypto becomes opportunistic: the aes/sha2 crates detect
+AES-NI/SHA-NI at runtime and fall back to software backends where
+absent. `native/build.sh` and the postinstall cargo tier are
+unchanged in behaviour — they build with `target-cpu=native` on the
+machine that runs the result, safe by construction; only a stale
+comment in build.sh was corrected. The CI workflow
+(`native-prebuilds.yml`) had the same dangerous flags on all three
+x64 entries (linux/darwin/win32): aligned to `-C target-cpu=x86-64-v2`
+with the ruling recorded in the header. The ARM64 entries carry no
+static features (empty rustflags) and were not affected.
+
+### Disassembly evidence (new prebuild)
+
+- `sha256rnds2` count: 2,592 → **64**, confined to exactly two
+  symbols (the two sha2 versions' backend functions
+  `sha2::sha256::x86_sha::compress`, `sha2::sha256::x86::digest_blocks`).
+- The dispatcher is visibly guarded: `call shani_cpuid::init_get::
+  init_inner` → `test %al,%al` → soft path / SHA-NI backend;
+  36 `cpuid` instructions present in the binary.
+- AES instructions are confined to aes-crate backend symbols
+  (`backends::x86_aes/x86_vaes256/x86_vaes512`, autodetect wrappers),
+  reachable only through the runtime dispatchers.
+- Guarantee argument: with no optional ISA feature enabled at
+  compile time, LLVM cannot emit those instructions outside the
+  crates' `#[target_feature]` backend functions, and those are only
+  reachable behind a cpuid check that now actually executes.
+- Binary: 2,288,528 B, max glibc symbol still 2.34.
+
+### Bench (media, median-of-3 methodology, this VM; Rust one-shot decrypt)
+
+| Build | 64 KB | 1 MB |
+|---|---|---|
+| `target-cpu=native` (local build) | 480.6 MB/s | 525.7 MB/s |
+| Static portable (v2 +aes/+sha/+pclmulqdq) — WITHDRAWN | 484.5 MB/s | 513.8 MB/s |
+| Plain generic (no baseline flags) | 405.8 MB/s | 457.9 MB/s |
+| **New prebuild (v2 only, runtime detection)** | **515.5 MB/s** | **531.3 MB/s** |
+
+The new build lands at/near the native line, not the generic line:
+the plain-generic comparison build had no baseline flags at all,
+while v2 + working runtime detection (this VM has AES-NI/SHA-NI)
+closes the gap. Fresh confirmation run against the final binary in
+this phase: 500.3 MB/s @64 KB, 533.4 MB/s @1 MB — consistent.
+On a CPU without the extensions the same binary takes the software
+backends instead of faulting (expected cost ≈ the generic line).
+
+### Verification (fresh, phase gate; resumed after Jev's explicit go-ahead)
+
+- All native harnesses against the new prebuild: smoke OK; codec
+  parity 243/243; codec-routing OK; proto parity 620/620;
+  proto-routing OK; noise-interop ALL ASSERTIONS PASSED;
+  signal-interop 19/19 (run with `BAILEYS_HYBRID_SIGNAL=1`, as its
+  header requires — a first flag-less run failed on that assertion,
+  a runner error already recorded once before in this log);
+  signal-state 4/4; media parity 10/10 groups; history parity 26/26;
+  appstate parity 91/91; appstate-encode parity 77/77; compression
+  parity 55/55.
+- Standalone loader test: with `native/index.node` removed, the
+  bridge resolved `native/prebuilds/linux-x64/index.node`, created a
+  core, ping round-tripped, and the media encrypt/decrypt round-trip
+  (the SIGILL crash site) passed through the prebuild. `index.node`
+  restored afterwards (identical bytes to the prebuild).
+- Jest full suite (official invocation,
+  `node --experimental-vm-modules ./node_modules/.bin/jest
+  --runInBand`): flags OFF **536/536, 38/38 suites**; flags ON (all
+  modules) **536/536, 38/38 suites**, exit 0. (A bare `npx jest` run
+  without `--experimental-vm-modules` fails 34 suites at load with
+  require(esm) errors — runner error, not a regression; the suite
+  counts also confirm the Phase 12/401-investigation total of 536.)
+- `npm run build` exit 0. Workflow YAML re-validated after the edit.
+
+### Honest limits
+
+- We cannot execute on a SHA-NI-less CPU in this environment; the
+  no-crash guarantee for such machines rests on the disassembly /
+  dispatch evidence above plus the crates' documented detection
+  behaviour, not on a live run. Jev's container is the first real
+  test of the software-fallback path.
+- The CI workflow remains unexecuted in CI (as before); only the
+  committed linux-x64 prebuild is verified.
+
+## Not done / next
+
+- No push performed (main agent pushes via GitHub API after review).
+- Jev to reinstall on the container and re-run the Phase-1 eval
+  (media round-trip) that originally crashed.

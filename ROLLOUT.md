@@ -30,10 +30,37 @@ fallback. The bridge also resolves
 time, so a prebuild dropped in by hand works even without the
 postinstall copy.
 
-The shipped linux-x64 prebuild is compiled for a portable baseline
-(x86-64-v2 + explicit AES/SHA codegen), not `target-cpu=native`; on
-the media bench it measured at parity with the native build
-(hardware AES/SHA active). It requires glibc ≥ 2.34 symbols.
+### Prebuild CPU requirements
+
+The shipped linux-x64 prebuild is compiled for the plain **x86-64-v2
+baseline and nothing more** — it runs on any x86-64 CPU implementing
+that baseline (in practice, 2008-era and later). It requires
+glibc ≥ 2.34 symbols.
+
+AES-NI and SHA-NI are **opportunistic, never assumed**: no optional
+ISA extension is enabled at compile time, so the RustCrypto crates
+select their hardware backends through runtime CPU detection. On a
+CPU (or hypervisor) exposing AES-NI/SHA-NI the hybrid crypto runs at
+hardware speed — on the media bench the prebuild measures at parity
+with a `target-cpu=native` build. On a CPU without them, the same
+binary silently takes the crates' software backends: slower crypto,
+**never a crash**.
+
+> **Defect history (Phase 13):** the first shipped prebuild was built
+> with static `+aes,+sha,+pclmulqdq` target features. That silently
+> disabled the crates' runtime detection (it compiles to
+> constant-true), so the binary executed SHA instructions
+> unconditionally and killed the host process with SIGILL
+> ("Illegal instruction", exit code 132) on a machine without SHA-NI.
+> The codec module was unaffected (it uses no SHA/AES), which is why
+> the crash surfaced on the media/noise/signal/app-state paths only.
+>
+> **If you hit this:** reinstall the package (or replace
+> `native/prebuilds/linux-x64/index.node` with the current one) so
+> the postinstall installs the rebuilt prebuild, then restart. No
+> state migration is involved — the TS store was never touched by
+> the crash. Local builds via `native/build.sh` were never affected:
+> they use `target-cpu=native` on the machine that runs the result.
 
 ## Ground rules
 
