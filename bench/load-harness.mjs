@@ -52,6 +52,14 @@ const HYBRID_ENV = {
 	BAILEYS_HYBRID_COMPRESSION: '1'
 }
 
+// Fase 10: since the rollout wiring landed, the flags change what
+// lib/ code does — so a 'ts' child must get the flags explicitly OFF.
+// (In Fase 9 the flags only mattered where this harness called the
+// bridge directly, and passing HYBRID_ENV to both modes was harmless;
+// with the wiring in place it silently turned the TS arm hybrid.)
+const TS_ENV = Object.fromEntries(Object.keys(HYBRID_ENV).map(k => [k, '0']))
+const envForMode = mode => (mode === 'hybrid' ? HYBRID_ENV : TS_ENV)
+
 const median = xs => xs.slice().sort((a, b) => a - b)[Math.floor(xs.length / 2)]
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
@@ -913,7 +921,7 @@ const parent = async argv => {
 				const rs = []
 				for (let r = 0; r < runs; r++) {
 					rs.push(
-						runChild(['--child', 'accounts', '--mode', mode, '--n', String(n), '--load', String(load)], HYBRID_ENV)
+						runChild(['--child', 'accounts', '--mode', mode, '--n', String(n), '--load', String(load)], envForMode(mode))
 					)
 				}
 
@@ -927,7 +935,7 @@ const parent = async argv => {
 			const rs = []
 			const slopeRuns = Math.min(runs, 2)
 			for (let r = 0; r < slopeRuns; r++) {
-				rs.push(runChild(['--child', 'slope', '--mode', mode], HYBRID_ENV))
+				rs.push(runChild(['--child', 'slope', '--mode', mode], envForMode(mode)))
 			}
 
 			out.slope.push({ mode, runs: rs })
@@ -943,7 +951,7 @@ const parent = async argv => {
 			const rs = []
 			for (let r = 0; r < runs; r++) {
 				rs.push(
-					runChild(['--child', 'lag', '--mode', mode], { ...HYBRID_ENV, LOAD_HIST_BLOB: blobPath })
+					runChild(['--child', 'lag', '--mode', mode], { ...envForMode(mode), LOAD_HIST_BLOB: blobPath })
 				)
 			}
 

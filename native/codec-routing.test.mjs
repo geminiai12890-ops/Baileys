@@ -48,17 +48,22 @@ assert.equal(stats.rustEncode, 0, 'small node must not route to Rust')
 assert.equal(stats.tsEncode, 1, 'small node must count as TS encode')
 
 // 2. large node -> Rust path, byte-identical output
+// (Fase 10: lib/WABinary's encodeBinaryNode is itself wired to the
+// bridge, so routing stats are captured before the reference encode —
+// the reference call would take the same Rust route and count again.)
 resetCodecRoutingStats()
 const bigOut = encodeBinaryNodeHybrid(fanout64)
-assert.ok(bigOut.equals(encodeBinaryNode(fanout64)), 'large node output must equal TS encode')
 stats = getCodecRoutingStats()
 assert.equal(stats.rustEncode, 1, 'large node must route to Rust')
 assert.equal(stats.tsEncode, 0, 'large node must not use TS encode')
+assert.ok(bigOut.equals(encodeBinaryNode(fanout64)), 'large node output must equal TS encode')
 
 // 3. decode stays on the TS path under the default decode threshold
-// (MAX_SAFE_INTEGER — the R-1 ruling), even for a large stanza
-resetCodecRoutingStats()
+// (MAX_SAFE_INTEGER — the R-1 ruling), even for a large stanza.
+// The stanza is built before the reset: with the Fase 10 wiring the
+// lib encoder itself routes to Rust and would count as a rustEncode.
 const stanza = encodeBinaryNode(fanout64)
+resetCodecRoutingStats()
 const decoded = await decodeBinaryNodeHybrid(stanza)
 assert.deepEqual(decoded, await decodeBinaryNode(stanza), 'decode result must equal TS decode')
 stats = getCodecRoutingStats()
@@ -88,8 +93,9 @@ delete process.env.BAILEYS_HYBRID_CODEC_DECODE_MIN_BYTES
 // 4. threshold env override: lowering it routes the small node to Rust
 process.env.BAILEYS_HYBRID_CODEC_MIN_BYTES = '10'
 resetCodecRoutingStats()
-assert.ok(encodeBinaryNodeHybrid(ack).equals(encodeBinaryNode(ack)))
+const ackRustOut = encodeBinaryNodeHybrid(ack)
 assert.equal(getCodecRoutingStats().rustEncode, 1, 'lowered threshold must route ack to Rust')
+assert.ok(ackRustOut.equals(encodeBinaryNode(ack)))
 
 // 5. threshold env override: raising it keeps the large node on TS
 process.env.BAILEYS_HYBRID_CODEC_MIN_BYTES = '999999999'
@@ -100,16 +106,23 @@ assert.equal(stats.rustEncode, 0, 'raised threshold must keep fanout-64 on TS')
 assert.equal(stats.tsEncode, 1)
 delete process.env.BAILEYS_HYBRID_CODEC_MIN_BYTES
 
-// 6. native error on a large node -> TS fallback, still byte-identical
+// 6. native error on a large node -> TS fallback, still byte-identical.
+// Since the Fase 10 wiring, the bridge wrapper's TS fallback is the
+// wired lib encoder, which makes its own native attempt before
+// completing on TS — so one wrapper call counts 2 native fallbacks
+// (the direct attempt + the wired fallback's attempt) and 1 TS
+// encode. Production traffic calls the wired encoder directly and
+// attempts the native encode exactly once.
 __setEncodeNodeStanzaForTesting(() => {
 	throw new Error('injected native failure')
 })
 resetCodecRoutingStats()
-assert.ok(encodeBinaryNodeHybrid(fanout64).equals(encodeBinaryNode(fanout64)), 'fallback output must equal TS encode')
+const fallbackOut = encodeBinaryNodeHybrid(fanout64)
 stats = getCodecRoutingStats()
-assert.equal(stats.nativeFallbacks, 1, 'native error must count as a fallback')
+assert.equal(stats.nativeFallbacks, 2, 'native error must count as a fallback on both attempts')
 assert.equal(stats.tsEncode, 1, 'fallback must complete on the TS codec')
 __setEncodeNodeStanzaForTesting(null)
+assert.ok(fallbackOut.equals(encodeBinaryNode(fanout64)), 'fallback output must equal TS encode')
 
 // 7. flag off -> everything TS
 delete process.env.BAILEYS_HYBRID_CODEC
