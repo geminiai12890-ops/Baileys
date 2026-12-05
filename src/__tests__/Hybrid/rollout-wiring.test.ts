@@ -13,13 +13,18 @@ import { pipeline } from 'stream/promises'
 import { deflateSync, gzipSync } from 'zlib'
 import { proto } from '../../../WAProto/index.js'
 import { NOISE_WA_HEADER } from '../../Defaults'
+import http from 'http'
+import type { AddressInfo } from 'net'
 import {
 	createDecompressorStreamHybrid,
+	createMediaDecryptorHybrid,
 	getCodecRoutingStats,
 	getHistoryRoutingStats,
+	getMediaRoutingStats,
 	makeNoiseHandlerForSocket
 } from '../../Hybrid/bridge'
 import { downloadAndProcessHistorySyncNotification } from '../../Utils/history'
+import { downloadEncryptedContent, encryptedStream, getMediaKeys } from '../../Utils/messages-media'
 import type { KeyPair } from '../../Types'
 import { aesDecryptGCM, aesEncryptGCM, Curve, hkdf } from '../../Utils/crypto'
 import { makeNoiseHandler } from '../../Utils/noise-handler'
@@ -556,5 +561,142 @@ describe('Fase 10 wiring: history sync processing', () => {
 		await expect(
 			downloadAndProcessHistorySyncNotification({ initialHistBootstrapInlinePayload: corrupt }, {})
 		).rejects.toThrow(/HISTORY_/)
+	})
+})
+
+describe('Fase 10 wiring: media crypto', () => {
+	it('getMediaKeys derives identical keys through Rust when the flag is on', async () => {
+		const mediaKey = Buffer.alloc(32, 11)
+		setFlags({})
+		const expected = await getMediaKeys(mediaKey, 'image')
+
+		const before = getMediaRoutingStats()
+		setFlags({ BAILEYS_HYBRID_MEDIA: '1' })
+		const actual = await getMediaKeys(mediaKey, 'image')
+		const after = getMediaRoutingStats()
+
+		expect(after.rustKeys - before.rustKeys).toBe(1)
+		expect(Buffer.from(actual.iv).equals(Buffer.from(expected.iv))).toBe(true)
+		expect(Buffer.from(actual.cipherKey).equals(Buffer.from(expected.cipherKey))).toBe(true)
+		expect(Buffer.from(actual.macKey!).equals(Buffer.from(expected.macKey!))).toBe(true)
+	})
+
+	it('encryptedStream output decrypts under the TS reference (and reports identical digests)', async () => {
+		const { createHash, createHmac, createDecipheriv } = await import('crypto')
+		const { readFile, unlink } = await import('fs/promises')
+		const plaintext = Buffer.from('streamed media payload '.repeat(500))
+
+		setFlags({ BAILEYS_HYBRID_MEDIA: '1' })
+		const before = getMediaRoutingStats()
+		const result = await encryptedStream(plaintext, 'image')
+		const after = getMediaRoutingStats()
+		expect(after.rustEncrypts - before.rustEncrypts).toBeGreaterThan(0)
+
+		try {
+			const encFile = await readFile(result.encFilePath)
+			// TS reference decryption of the hybrid-produced file
+			setFlags({})
+			const keys = await getMediaKeys(result.mediaKey, 'image')
+			const ct = encFile.subarray(0, encFile.length - 10)
+			const mac = encFile.subarray(encFile.length - 10)
+			const expectedMac = createHmac('sha256', keys.macKey!)
+				.update(Buffer.concat([Buffer.from(keys.iv), ct]))
+				.digest()
+				.subarray(0, 10)
+			expect(mac.equals(expectedMac)).toBe(true)
+			expect(result.mac.equals(expectedMac)).toBe(true)
+
+			const decipher = createDecipheriv('aes-256-cbc', keys.cipherKey, keys.iv)
+			const decrypted = Buffer.concat([decipher.update(ct), decipher.final()])
+			expect(decrypted.equals(plaintext)).toBe(true)
+			expect(result.fileSha256.equals(createHash('sha256').update(plaintext).digest())).toBe(true)
+			expect(result.fileEncSha256.equals(createHash('sha256').update(encFile).digest())).toBe(true)
+			expect(result.fileLength).toBe(plaintext.length)
+		} finally {
+			await unlink(result.encFilePath).catch(() => {})
+		}
+	})
+
+	describe('downloadEncryptedContent edge matrix (local server)', () => {
+		const mediaKey = Buffer.alloc(32, 7)
+		let server: http.Server
+		let baseUrl = ''
+		let current = Buffer.alloc(0)
+
+		const encryptRef = async (plaintext: Buffer, key: Buffer) => {
+			const { createCipheriv, createHmac } = await import('crypto')
+			const keys = await getMediaKeys(key, 'image')
+			const cipher = createCipheriv('aes-256-cbc', keys.cipherKey, keys.iv)
+			const ct = Buffer.concat([cipher.update(plaintext), cipher.final()])
+			const mac = createHmac('sha256', keys.macKey!).update(Buffer.concat([Buffer.from(keys.iv), ct])).digest().subarray(0, 10)
+			return Buffer.concat([ct, mac])
+		}
+
+		const collect = (stream: Readable) =>
+			new Promise<{ ok: boolean; bytes?: Buffer; error?: string }>(resolve => {
+				const parts: Buffer[] = []
+				stream.on('data', (c: Buffer) => parts.push(c))
+				stream.on('end', () => resolve({ ok: true, bytes: Buffer.concat(parts) }))
+				stream.on('error', (err: Error) => resolve({ ok: false, error: err.message }))
+			})
+
+		beforeAll(async () => {
+			server = http.createServer((_req, res) => {
+				res.end(current)
+			})
+			await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+			baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/x.enc`
+		})
+
+		afterAll(async () => {
+			await new Promise<void>(resolve => server.close(() => resolve()))
+		})
+
+		const runCase = async (file: Buffer) => {
+			current = file
+			setFlags({})
+			const tsKeys = await getMediaKeys(mediaKey, 'image')
+			const tsResult = await collect(await downloadEncryptedContent(baseUrl, tsKeys, {}))
+
+			setFlags({ BAILEYS_HYBRID_MEDIA: '1' })
+			const hybridKeys = await getMediaKeys(mediaKey, 'image')
+			const decryptor = createMediaDecryptorHybrid(mediaKey, 'image')
+			if (!decryptor) {
+				throw new Error('hybrid decryptor unavailable with the flag on')
+			}
+
+			const hybridResult = await collect(
+				await downloadEncryptedContent(baseUrl, hybridKeys, { hybridDecryptor: decryptor })
+			)
+			return { tsResult, hybridResult }
+		}
+
+		it('normal and empty-plaintext files decrypt identically', async () => {
+			for (const plain of [Buffer.from('hello media world, this is a test file!!'), Buffer.alloc(0)]) {
+				const file = await encryptRef(plain, mediaKey)
+				const { tsResult, hybridResult } = await runCase(file)
+				expect(tsResult.ok).toBe(true)
+				expect(hybridResult.ok).toBe(true)
+				expect(hybridResult.bytes!.equals(plain)).toBe(true)
+			}
+		})
+
+		it('zero-byte and truncated files fail with the truncated verdict on both paths', async () => {
+			const good = await encryptRef(Buffer.from('hello media world, this is a test file!!'), mediaKey)
+			for (const file of [Buffer.alloc(0), good.subarray(0, 20)]) {
+				const { tsResult, hybridResult } = await runCase(file)
+				expect(tsResult).toEqual({ ok: false, error: 'Media file is truncated or malformed' })
+				expect(hybridResult).toEqual({ ok: false, error: 'Media file is truncated or malformed' })
+			}
+		})
+
+		it('a corrupted MAC fails with the MAC verdict on both paths (plaintext before the error stays untrusted)', async () => {
+			const good = await encryptRef(Buffer.from('hello media world, this is a test file!!'), mediaKey)
+			const bad = Buffer.from(good)
+			bad[bad.length - 1] = bad[bad.length - 1]! ^ 1
+			const { tsResult, hybridResult } = await runCase(bad)
+			expect(tsResult).toEqual({ ok: false, error: 'Media MAC mismatch' })
+			expect(hybridResult).toEqual({ ok: false, error: 'Media MAC mismatch' })
+		})
 	})
 })

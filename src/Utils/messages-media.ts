@@ -11,6 +11,13 @@ import { pipeline, Readable, Transform } from 'stream'
 import { URL } from 'url'
 import { proto } from '../../WAProto/index.js'
 import { DEFAULT_ORIGIN, MEDIA_HKDF_KEY_MAPPING, MEDIA_PATH_MAP, type MediaType } from '../Defaults'
+import {
+	createMediaDecryptorHybrid,
+	createMediaEncryptorHybrid,
+	getMediaKeysHybrid,
+	isHybridEnabled,
+	type HybridMediaDecryptor
+} from '../Hybrid/bridge'
 import type {
 	BaileysEventMap,
 	DownloadableMessage,
@@ -103,6 +110,13 @@ export async function getMediaKeys(
 
 	if (typeof buffer === 'string') {
 		buffer = Buffer.from(buffer.replace('data:;base64,', ''), 'base64')
+	}
+
+	// Fase 10 wiring (R-5): with BAILEYS_HYBRID_MEDIA=1 the HKDF
+	// expansion runs in Rust; the derived keys are byte-identical.
+	const hybridKeys = getMediaKeysHybrid(buffer, mediaType)
+	if (hybridKeys) {
+		return hybridKeys
 	}
 
 	// expand using HKDF to 112 bytes, also pass in the relevant app info
@@ -444,14 +458,19 @@ export const encryptedStream = async (
 	}
 
 	let fileLength = 0
-	const aes = Crypto.createCipheriv('aes-256-cbc', cipherKey, iv)
-	const hmac = Crypto.createHmac('sha256', macKey!).update(iv)
-	const sha256Plain = Crypto.createHash('sha256')
-	const sha256Enc = Crypto.createHash('sha256')
+	// Fase 10 wiring (R-5): with BAILEYS_HYBRID_MEDIA=1 the cipher, MAC
+	// and both hashes run in one Rust streaming session; the session is
+	// chosen here, before the stream starts, and never mid-stream. When
+	// the module is off this is exactly the Node crypto setup.
+	const hybridEncryptor = createMediaEncryptorHybrid(mediaKey, mediaType)
+	const aes = hybridEncryptor ? undefined : Crypto.createCipheriv('aes-256-cbc', cipherKey, iv)
+	const hmac = hybridEncryptor ? undefined : Crypto.createHmac('sha256', macKey!).update(iv)
+	const sha256Plain = hybridEncryptor ? undefined : Crypto.createHash('sha256')
+	const sha256Enc = hybridEncryptor ? undefined : Crypto.createHash('sha256')
 
 	const onChunk = async (buff: Buffer) => {
-		sha256Enc.update(buff)
-		hmac.update(buff)
+		sha256Enc?.update(buff)
+		hmac?.update(buff)
 		// Handle backpressure: if write returns false, wait for drain
 		if (!encFileWriteStream.write(buff)) {
 			await once(encFileWriteStream, 'drain')
@@ -478,17 +497,28 @@ export const encryptedStream = async (
 				}
 			}
 
-			sha256Plain.update(data)
-			await onChunk(aes.update(data))
+			sha256Plain?.update(data)
+			await onChunk(hybridEncryptor ? hybridEncryptor.update(data) : aes!.update(data))
 		}
 
-		await onChunk(aes.final())
+		let mac: Buffer
+		let fileSha256: Buffer
+		let fileEncSha256: Buffer
+		if (hybridEncryptor) {
+			const fin = hybridEncryptor.finish()
+			await onChunk(fin.finalChunk)
+			mac = fin.mac
+			fileSha256 = fin.fileSha256
+			fileEncSha256 = fin.fileEncSha256
+		} else {
+			await onChunk(aes!.final())
 
-		const mac = hmac.digest().slice(0, 10)
-		sha256Enc.update(mac)
+			mac = hmac!.digest().slice(0, 10)
+			sha256Enc!.update(mac)
 
-		const fileSha256 = sha256Plain.digest()
-		const fileEncSha256 = sha256Enc.digest()
+			fileSha256 = sha256Plain!.digest()
+			fileEncSha256 = sha256Enc!.digest()
+		}
 
 		encFileWriteStream.write(mac)
 
@@ -519,10 +549,11 @@ export const encryptedStream = async (
 		// destroy all streams with error
 		encFileWriteStream.destroy()
 		originalFileStream?.destroy?.()
-		aes.destroy()
-		hmac.destroy()
-		sha256Plain.destroy()
-		sha256Enc.destroy()
+		hybridEncryptor?.destroy()
+		aes?.destroy()
+		hmac?.destroy()
+		sha256Plain?.destroy()
+		sha256Enc?.destroy()
 		stream.destroy()
 
 		try {
@@ -552,6 +583,36 @@ export type MediaDownloadOptions = {
 	options?: RequestInit
 	/** Optional media host override; falls back to DEF_MEDIA_HOST when not provided. */
 	host?: string
+	/**
+	 * Internal (Fase 10 wiring): a Rust-backed decryptor session created
+	 * by downloadContentFromMessage when BAILEYS_HYBRID_MEDIA=1. Only
+	 * ever set for full downloads — range downloads cannot verify the
+	 * MAC and always stay on the TS path.
+	 */
+	hybridDecryptor?: HybridMediaDecryptor | null
+}
+
+/**
+ * Map a Rust media verdict onto the error the TS download path raises
+ * for the same condition, so stream consumers see identical failures
+ * on either path. MEDIA_DECRYPT (padding failure on a MAC-valid file)
+ * has no TS Boom — TS surfaces the raw decipher error there — so the
+ * bridge error propagates unchanged.
+ */
+const mediaVerdictError = (error: Error): Error => {
+	if (error.message.startsWith('MEDIA_TRUNCATED')) {
+		return new Boom('Media file is truncated or malformed', { statusCode: 400 })
+	}
+
+	if (error.message.startsWith('MEDIA_MAC_MISMATCH')) {
+		return new Boom('Media MAC mismatch', { statusCode: 400 })
+	}
+
+	if (error.message.startsWith('MEDIA_EMPTY')) {
+		return new Boom('Media file is empty', { statusCode: 400 })
+	}
+
+	return error
 }
 
 const invalidMediaUrl = (message: string) => new Boom(message, { statusCode: 400 })
@@ -641,7 +702,21 @@ export const downloadContentFromMessage = async (
 
 	const keys = await getMediaKeys(mediaKey, type)
 
-	return downloadEncryptedContent(downloadUrl, keys, opts)
+	// Fase 10 wiring (R-5): with BAILEYS_HYBRID_MEDIA=1, full downloads
+	// decrypt in Rust. The decryptor is created here — before the
+	// download starts, never mid-stream — because it is keyed by the
+	// media key, which only this layer still has. Range downloads keep
+	// the TS path: they cannot verify the MAC (see
+	// downloadEncryptedContent), and the Rust session always does.
+	// getMediaKeys above already rejected an empty media key, so a
+	// non-string media key here is a usable Uint8Array. (A base64 string
+	// media key keeps the TS path — the bridge session takes raw bytes.)
+	const hybridDecryptor =
+		!opts.startByte && !opts.endByte && mediaKey && typeof mediaKey !== 'string' && isHybridEnabled('media')
+			? createMediaDecryptorHybrid(mediaKey, type)
+			: null
+
+	return downloadEncryptedContent(downloadUrl, keys, { ...opts, hybridDecryptor })
 }
 
 /** WhatsApp media ends with the first 10 bytes of HMAC-SHA256(macKey, iv || ciphertext) */
@@ -659,7 +734,7 @@ const MEDIA_MAC_LENGTH = 10
 export const downloadEncryptedContent = async (
 	downloadUrl: string,
 	{ cipherKey, iv, macKey }: MediaDecryptionKeyInfo,
-	{ startByte, endByte, options }: MediaDownloadOptions = {}
+	{ startByte, endByte, options, hybridDecryptor }: MediaDownloadOptions = {}
 ) => {
 	let bytesFetched = 0
 	let startChunk = 0
@@ -726,6 +801,27 @@ export const downloadEncryptedContent = async (
 
 	const output = new Transform({
 		transform(chunk, _, callback) {
+			// Fase 10 wiring (R-5): a Rust decryptor session owns the
+			// whole decrypt+MAC pipeline. Plaintext it returns is
+			// UNTRUSTED until finish() succeeds in final() — exactly the
+			// contract the TS path documents above: bytes stream out as
+			// they arrive and the verdict lands as a stream error at
+			// the end if the MAC does not verify.
+			if (hybridDecryptor) {
+				try {
+					const out = hybridDecryptor.update(chunk)
+					if (out.length > 0) {
+						this.push(out)
+					}
+
+					callback()
+				} catch (error: any) {
+					callback(mediaVerdictError(error))
+				}
+
+				return
+			}
+
 			let data = remainingBytes.length ? Buffer.concat([remainingBytes, chunk]) : chunk
 
 			// when checking the MAC, hold back the last bytes: they may be the MAC itself
@@ -758,6 +854,21 @@ export const downloadEncryptedContent = async (
 			}
 		},
 		final(callback) {
+			if (hybridDecryptor) {
+				try {
+					const tail = hybridDecryptor.finish()
+					if (tail.length > 0) {
+						this.push(tail)
+					}
+
+					callback()
+				} catch (error: any) {
+					callback(mediaVerdictError(error))
+				}
+
+				return
+			}
+
 			try {
 				if (hmac) {
 					if (remainingBytes.length !== MEDIA_MAC_LENGTH) {
@@ -779,6 +890,10 @@ export const downloadEncryptedContent = async (
 			} catch (error: any) {
 				callback(error)
 			}
+		},
+		destroy(error, callback) {
+			hybridDecryptor?.destroy()
+			callback(error)
 		}
 	})
 	// pipeline, not pipe: pipe() does not forward a source error, so a connection that
