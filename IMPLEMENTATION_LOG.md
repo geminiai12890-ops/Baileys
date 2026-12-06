@@ -3005,15 +3005,229 @@ adaptation Tranches 1+2", and the 408/409 query() semantics are
 documented there as the adaptation's one consumer-visible
 behavior change.
 
+## Phase 16 — Completeness sweep: remaining-diff inventory vs v7.1.0 (post-Tranche 2)
+
+Jev approved closing the adaptation with a proof, not an
+assumption: "sweep final + item kecil saja, arsitektural tetap
+Deferred". Method: `diff -rq` of upstream `packages/baileys/src`
+(tag 67ddb767) against our `src` (90 entries), then a three-way
+comparison of every differing file against the stock 7.0.2 base
+(161a8bf, present in both repos) to separate *our* delta
+(hybrid + Tranche 1/2 ports) from *upstream's* delta, plus a
+hunk-coverage pass over the 22 files both sides changed: every
+upstream hunk whose added lines are absent in ours (or whose
+removed lines linger) was read and classified by hand. Classes:
+(a) intentional-hybrid / explained divergence, (b) monorepo /
+libsignal-7 / WASM-only, (c) Deferred-registered, (d)
+PORTABLE-MISSED → ported under this phase.
+
+### (d) items found and ported (each TDD, gate green before the next)
+
+| # | Item | Upstream | Commit | Verification |
+|---|---|---|---|---|
+| D1 | Keyed mutexes (`sock.messageMutex` etc., keyed by our Stage ports) crashed the 7.0.x unkeyed call form `mutex(task)` — the function was taken as the key and `runExclusive(undefined)` threw `callback is not a function`. Upstream's final form: unkeyed call locks every key + one-time `BAILEYS_UNKEYED_MUTEX` DeprecationWarning | accf68f | 7d08510 | Ported test red 2/3 (exact predicted TypeError), green 3/3 after; build exit 0 |
+| D2 | `extractDeviceJids` kept `domainType` in a variable shared across the device loop: one hosted device rewrote the domain for every later device; device 99 was not forced to the hosted domain; an already-hosted LID could be mapped to plain HOSTED (wrong namespace) | 0f964dd (+3b310f9 test) | 2a51f5d, test-completion 5/5 in a follow-up commit | signal-hosted.test.ts red 3/7 → green 7/7; signal.device-domain.test.ts green 5/5 |
+| D3 | `migrateSession` device-99 defects (adapted port — our TS implementation keeps its H4 lock-scope shape): discovery probed only `user.99` (hosted-address rows stranded); source address re-derived from the constructed JID (plain rows fetched under the hosted address and missed); destination built via `transferDevice` onto plain LID → `jidToSignalProtocolAddress` throws for device 99 (migration crashed); a live LID session was overwritten by the PN copy. Fix: probe both address shapes, carry the found address string into fetch/delete/lock scope, device-99 destination → `hosted.lid`, live-LID destination guard, hosted alias processed last and counted once | ff1fc57 | 2c421fc | New test file: all 3 cases red pre-fix (probe miss migrated=0; plain row threw "Unexpected non-hosted device JID with device 99"; LID overwritten migrated=1), green 3/3 after; neighbouring Signal suites green; build exit 0 |
+| D4 | `decryptMessageNode`'s stub path did `err.message.toString()` — a non-Error throw from a signal binding (string/null) crashed the receive pipeline inside its own error handler instead of producing a CIPHERTEXT stub | b66cd67 | 447c6a9 | New test red at decode-wa-message.ts:409 exactly, green after (suite 14/14) |
+| D5 | Identity-change in-flight guard: our Stage form required `ctx.inFlightRefreshes` (a 7.0.x-style external caller omitting it would throw) and added a `skipped_in_flight` result variant (breaks exhaustive switches in 7.0.x callers). Upstream final form: field optional with a per-`debounceCache` WeakMap fallback, in-flight reported as `debounced` | v7.1.0 final form | 93c8adc | Updated in-flight test red 2/4 → green; both identity suites 20/20; build exit 0. Our only internal caller branches solely on `no_identity_node`, unaffected |
+| D6 | Raw NUL bytes in source (git treats the files as binary; diffs/merges degrade): `lock-manager.ts` (1, in `refKey`), `auth-utils.ts` (2, in `lockKeyForRef` + its doc comment). Normalized to `\0` escapes — runtime strings identical; matches upstream's final text byte-for-byte at both spots | v7.1.0 final form (guard test from 3b310f9) | 9d3a46b | Ported source-encoding test red with exactly those two offenders → green; lock/migration suites green |
+| D7 | `useMultiFileAuthState` `list()`/`listIds()` id-decoding regression test was missed by Tranche 1 (the production file is byte-identical to upstream; the mangling round-trip was verified by hand in Phase 14 but had no regression test) | v7.1.0 test file | 4c553d0 | Green 3/3 as ported (confirms shipped behavior) |
+| D8 | `sock.user` frozen at layer-composition time: every socket layer spreads `...sock`, evaluating the base `get user()` once — `creds.me` is assigned only at pair-success, after composition, so the final object's `user` stayed `undefined` (fresh pairing) or stale for the socket's whole life. Ported the `user` half of upstream's fix (live getter defined on the final object); the `status` half belongs to the deferred lifecycle and was NOT ported | a2121c7 (partial) | d2edaf2 | New test (frame-dispatch harness pattern) red with the exact frozen-`undefined` symptom → green; frame-dispatch suite green; build exit 0 |
+
+### Classification of everything else that differs
+
+(a) Intentional-hybrid / explained divergence:
+
+- `src/Hybrid/bridge.ts`, `src/Hybrid/proto-schema.ts`,
+  `src/__tests__/Hybrid/*` — the hybrid itself; no upstream
+  counterpart exists.
+- `WABinary/encode.ts`, `WABinary/decode.ts` — upstream ==
+  stock; only we changed them (R-1 wiring).
+- `Signal/libsignal.ts` (outside D3) — ours is the R-4 wiring +
+  Stage-series ports; the remaining upstream delta is the
+  libsignal-7 repository rewrite (b), including its
+  DUPLICATE_MESSAGE error-vocabulary mapping, which has no
+  counterpart vocabulary in our stack (our receive path matches
+  the JS-libsignal/R-4 texts, covered by signal-interop 19/19).
+- `Socket/chats.ts` — residual upstream delta is the core
+  app-state restructure (b), lifecycle renames (c), and the
+  `fetchPrivacySettings` hunk: its error-node half is already
+  covered in our tree because our `query()` asserts
+  `assertNodeErrorFree` centrally (socket.ts); the residual
+  child-by-tag vs `content[0]` difference is defensive shape,
+  not a defect in our tree.
+- `Socket/messages-recv.ts` — every Stage hunk verified present
+  in ours (placeholder single-flight + undefined-id guard, H9
+  `incrementRetryAndGet`, Stage 6 `attemptRetryRequest`, keyed
+  receipt mutex); residual = msmsg (c), lifecycle rename (c),
+  `import type Long` cosmetic.
+- `Socket/messages-send.ts` — 89e35c5 was ported in adapted
+  shape in Phase 15 (media_conn machinery stayed in the layer;
+  base socket clears it in `end()`); residual = tc-token helper
+  rename and cast cosmetics from the same restructure.
+- `Utils/auth-utils.ts` (outside D6) — ours is the Stage 1/2/5
+  form; residual upstream delta is upstream's later refactors of
+  the same machinery (802c828 lock streamline — perf, not a
+  defect fix; NodeCache→LRUCache dependency consolidation).
+- `Utils/lock-manager.ts` (outside D6) — ours is the Stage 1
+  port form; upstream's final form differs by the same 802c828
+  streamline (precomputed key strings vs per-ref compare);
+  behaviorally equivalent sorted multi-lock acquisition.
+- `Utils/history.ts`, `Utils/link-preview.ts`,
+  `__tests__/Socket/frame-dispatch.test.ts` — hunk coverage
+  complete: every upstream added line is present in ours
+  (Tranche 1/2 ports).
+- `Utils/message-retry-manager.ts`, `Utils/messages-media.ts`
+  (residual), `Utils/messages.ts`, `WABinary/jid-utils.ts` —
+  upstream residual is type-only cast/optional-chain cosmetics
+  with zero runtime effect (byproducts of upstream type
+  refactors).
+- `Utils/process-message.ts` (outside (c) hunks) — history
+  section restructured around our R-6 wiring; all upstream
+  added lines present in some form.
+- `Utils/signal.ts` (outside D2) — `getNextPreKeysNode` final
+  form (alloc/commit split + deprecated merged `update` getter)
+  verified fully ported in Tranche 2; remaining hunks are
+  optional-chaining cosmetics.
+- `__tests__/Utils/migrate-auth-state.test.ts`,
+  `__tests__/Utils/use-sqlite-auth-state.test.ts` — alternative
+  test forms written in Tranche 1 for production files that are
+  byte-identical to upstream. Coverage differences recorded:
+  upstream additionally tests migrate-without-`list()` throwing
+  (behavior present in the identical production code), SQLite
+  rollback-on-throw and `clear()`; ours additionally tests
+  sender-key mangled-id migration and cross-instance visibility.
+- `__tests__/Signal/Group/sender-key-state-regression.test.ts`,
+  `__tests__/Signal/libsignal-log-redaction.test.ts` — stock-era
+  tests upstream deleted in the rewrite; retained because our
+  tree keeps the behavior they pin (reverse direction, below).
+- Test-file cosmetics with no behavioral content:
+  `__tests__/Socket/remote-input-hardening.test.ts` (prettier
+  reflow), `__tests__/Utils/app-state-sync-resilience.test.ts`
+  (`as any` removals), `__tests__/Utils/process-sync-action.test.ts`
+  (reflow), `__tests__/Utils/sync-action-utils.test.ts` (cast
+  removal).
+- `package.json` — version stays 7.0.2 (the fork's basis;
+  ROLLOUT documents it); peerDependencies byte-identical
+  (better-sqlite3 peer included); devDependency pin differences
+  are monorepo tooling; `protobufjs-cli` is ours-only (WAProto
+  regeneration). `WAProto/WAProto.proto` is byte-identical to
+  upstream (field 115 port complete); `WAProto/index.js` is the
+  Tranche 1 regeneration (accepted recursionLimit guards).
+
+(b) Monorepo / libsignal-7 / WASM-only — no portable surface in
+our 7.0.2-layout repo:
+
+- `Signal/Group/*.ts` (13 files) + new `Signal/Group/legacy-crypto.ts`
+  — upstream swapped `libsignal/src/*` imports for a vendored
+  legacy-crypto module as part of removing the `libsignal` npm
+  dependency; import-source only, no behavior change. Ours
+  keeps the npm package.
+- `Utils/crypto.ts` (Curve/md5/hkdf sourced from
+  `@whiskeysockets/baileys-core`), `Utils/lt-hash.ts` (import
+  rename to baileys-core), `Utils/chat-utils.ts` MAC hunks
+  (core MAC functions + WASM handle freeing),
+  `Utils/app-state.ts` (new, core app-state paging) — all
+  baileys-core consumers.
+- `Utils/noise-handler.ts` — the NoiseSession core move; also
+  a Deferred register row (c).
+- `__tests__/Signal/*` (15 files: concurrent-session,
+  counter-lease, deprecated-group-modules, duplicate-decrypt,
+  group-sender-key, identity-format, legacy-backlog,
+  legacy-codec, legacy-fixture, legacy-session, libsignal,
+  rollback, session-info, session-lost-update,
+  snapshot-session), `__tests__/Migration/*` (4 files),
+  `__tests__/fixtures/**` (591 files: migration fixture sets +
+  legacy-session-rc9.json), `__tests__/Utils/app-state-wasm.test.ts`,
+  `__tests__/Utils/signal-hosted.test.ts`'s companion
+  libsignal.test.ts cases — the libsignal 7 repository test
+  suite and its migration harness; they test upstream's
+  repository implementation directly. (signal-hosted.test.ts
+  itself tests a portable util and was ported under D2.)
+- `__tests__/Utils/curve-verify.test.ts` — upstream added a
+  `Curve.sign` Buffer-return test to guard their WASM swap
+  (their core returns Uint8Array, hence their `Buffer.from`
+  wrap in crypto.ts); probed directly in our tree: libsignal's
+  `calculateSignature` already returns a Buffer, so the guarded
+  behavior holds and no port is needed.
+- package.json dependencies: `@whiskeysockets/baileys-core`,
+  `protococktail`, `libsignal` as `workspace:^` — monorepo
+  wiring; ours keeps `whatsapp-rust-bridge` 0.5.4 + `libsignal`
+  ^6.0.1 from npm, consistent with the (b) rows above.
+
+(c) Deferred-registered (matches the plan's Register Deferred):
+
+- Lifecycle row: `Socket/socket.ts` (the a2121c7 rewrite:
+  `connect()/disconnect()/destroy()`, `getStatus`, reconnect
+  policy, `registerConnectionEndHandler`, `onConnectionEnd`
+  initiator plumbing), `Types/Socket.ts` (`autoConnect`,
+  `reconnect`, `ReconnectPolicy`/`ReconnectContext`),
+  `Types/State.ts` (`SocketStatus`, `DisconnectInitiator`),
+  `Utils/reconnect.ts` (new), `Socket/index.ts` `status` half
+  (see D8), `__tests__/Socket/lifecycle.test.ts`,
+  `__tests__/e2e/lifecycle.test-e2e.ts`, and the
+  `registerConnectionEndHandler` renames in chats/messages-recv.
+- `Socket/Client/websocket.ts` — its two hunks ride in a2121c7
+  (persistent-client reuse). Defect reachability checked in our
+  architecture: `connect()` is called exactly once per client
+  and clients are never reconnected; the `close()`-on-closed
+  hang is already guarded because `end()` checks
+  `ws.isClosed`/`ws.isClosing` before awaiting `ws.close()`.
+  Classified (c), not (d), on that evidence.
+- Message-secret row: `Utils/message-addon.ts`,
+  `Utils/message-secret-crypto.ts` (both new), their
+  `Utils/index.ts` exports, the addon-decryption hunks in
+  `Utils/process-message.ts` and `Socket/messages-recv.ts`
+  (`handleBotMessage`/msmsg), `__tests__/Utils/message-addon.test.ts`,
+  `__tests__/Socket/messages-recv.msmsg.test.ts`.
+- Protococktail row: `WABinary/constants.ts` (dictionary
+  sourced from the package; content verified identical to ours
+  in the v7.1.0 study — dictVersion 3, 236 single-byte + 4
+  double-byte lists), `Defaults/index.ts` (`DICT_VERSION` from
+  protococktail, value unchanged), `Utils/index.ts` export
+  hunks for it, `__tests__/Utils/protococktail-data.test.ts`,
+  `__tests__/WAProto/protococktail.test.ts`. Watch item stands.
+
+Reverse direction (files in our `src` with no upstream
+counterpart, excluding `Hybrid/` and `__tests__/Hybrid/`):
+exactly the two retained stock-era tests listed under (a).
+No unexplained ours-only files.
+
+### Final verification (fresh, final tree)
+
+- `npm run build` → exit 0.
+- Jest serial `--runInBand`: flags OFF **69/69 suites, 651
+  passed + 5 todo**; flags ON (all seven) **identical**.
+  Baseline post-Tranche 2 was 625 + 5 todo / 62 suites; the
+  +26 passed / +7 suites are exactly this phase's new tests
+  (keyed-mutex 3, signal-hosted 7, signal.device-domain 5,
+  decode stub +1, identity in-flight +1 net, source-encoding 2,
+  id-decode 3, migrate-device99 3, socket-user-getter 1).
+- Native harnesses: smoke PASS; codec parity 243/243 +
+  routing PASS; proto parity 620/620 + routing PASS; noise
+  interop ALL PASSED; signal-interop 19/19; signal-state 4/4
+  (run with its documented invocation — no env preset);
+  media parity 10/10 groups; history parity 26/26; appstate
+  89 + encode 71; compression 55/55.
+- yarn.lock untouched (no dependency changes in this phase);
+  working tree clean after the docs commit.
+- ROLLOUT.md unchanged: no (d) item alters a consumer-visible
+  fact beyond restoring documented 7.0.x call patterns (D1, D5)
+  and the live `sock.user` the docs already imply (D8); the
+  invariant statement stands.
+
 ## Not done / next
 
 - No push performed (main agent pushes via GitHub API after review).
-- Tranches 1 and 2 of the 7.1.0 adaptation are complete
-  (Phases 14 and 15 above). The adaptation plan is fully
-  executed; the Deferred register (libsignal 7/WASM stack,
+- The 7.1.0 adaptation is now complete AND proven complete:
+  Tranches 1+2 (Phases 14–15) plus this Phase 16 sweep, which
+  found and ported 8 missed portable items (D1–D8) and
+  classified every other remaining difference. The Deferred
+  register (libsignal 7/WASM stack incl. R-9 dual-engine,
   NoiseSession move, persistent lifecycle, message-secret
   addons, protococktail pipeline) remains untouched, each with
   its recorded trigger condition.
-- Known remainders unchanged: compression standalone counter, lag
-  gate (<20 ms p99), unexecuted CI / other-platform prebuilds,
-  untested tarball install.
+- Known remainders unchanged: re-pairing smoke (no live
+  account in this environment), compression standalone counter,
+  lag gate (<20 ms p99), unexecuted CI / other-platform
+  prebuilds, untested tarball install.
