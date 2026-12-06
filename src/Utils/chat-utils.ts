@@ -375,8 +375,14 @@ const applySyncdPatchHybrid = async (
 		case 'applied-snapshot-mac-mismatch':
 			foldHybridMutations(hybrid.mutations, mutationMap)
 			adoptState()
-			logger?.warn({ name, version: newState.version }, 'LTHash verification failed, skipping remaining patches')
-			return 'break'
+			// M7 (Stage 8): the TS loop now throws LTHashMismatchError on this
+			// exact check instead of warn+break — mirror it so the hybrid path
+			// stays behavior-identical to the TS path.
+			logger?.warn(
+				{ name, version: newState.version },
+				'LTHash verification failed — throwing LTHashMismatchError (M7) so caller can resync from snapshot'
+			)
+			throw new LTHashMismatchError(name, newState.version)
 		case 'patch-mac-invalid':
 			adoptState()
 			warnSkip('Invalid patch mac')
