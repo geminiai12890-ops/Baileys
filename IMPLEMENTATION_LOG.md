@@ -2504,11 +2504,181 @@ that originally crashed. Package in use is
 - The lag p99 <20 ms gate remains unmet from the synthetic load
   test (28-45 ms); live traffic above did not re-measure it.
 
+## Phase 14 — 7.1.0 adaptation, Tranche 1 (plan Tasks 4, 1, 2, 3, 5)
+
+Executed per `docs/superpowers/plans/2026-12-06-baileys-710-adaptation.md`
+(plan kept outside the repo), in the plan's order 4 → 1 → 2 → 3 → 5.
+Each task is a cherry-pick-style port of named upstream commits onto
+the 7.0.2 base — not a rebase. Local commits (not pushed; the main
+agent pushes via the GitHub API after review): Task 4 `48fe0ef`,
+Task 1 `3e8bffc`, Task 2 `6df5beb`, Task 3 `f98dfd0`, Task 5
+`d87f77a`, plus this record.
+
+### Task 4 — `long` dependency (upstream 02e0888, 158ce74)
+
+`long: ^5.2.3` declared in dependencies (it was an undeclared
+runtime dependency of the generated WAProto binding), and the
+`fix-imports.js` Long ESM configuration ported. `package-lock.json`
+became tracked in this commit per the plan (npm is the de-facto
+install path for consumers of this fork).
+
+### Task 1 — proto field 115 (upstream d17dfc5)
+
+`pollResultSnapshotMessageV3` corrected 114 → 115 in
+`WAProto.proto`; binding regenerated; Hybrid `proto-schema.ts` and
+`protoschema.rs` regenerated with field 115 verified; linux-x64
+prebuild refreshed under the Phase 13 ruling
+(`RUSTFLAGS="-C target-cpu=x86-64-v2"` only; disassembly
+`sha256rnds2` count = 64). Proto parity 620/620.
+
+**Follow-up finding (found in this tranche's final verification,
+recorded per plan Risk #5):** the regenerated binding — exactly as
+in upstream's own d17dfc5 (994 occurrences) — enforces protobufjs'
+`recursionLimit` (100) on encode/decode (`Error: max depth
+exceeded`). The v7.1.0 *tag* binding does not carry the guard (it
+was evidently generated with an older pbjs); both repos declare
+`protobufjs: ^7.6.5`, and the toolchain that declaration resolves
+to emits the guard. Decision: accept the guard (it is what the
+ported commit shipped and what the declared toolchain produces;
+100 matches protoc's own default recursion limit, and real message
+nesting is far below it). One harness consequence: the
+history-parity "deeply nested" fixture's 120 ephemeral wrappers
+(≈240 recursion levels — each wrapper costs two) can no longer be
+constructed through the TS binding; the fixture now uses 40
+wrappers (≈86 levels, still far beyond real traffic) and history
+parity passes 26/26. The decode-side guard is a real behaviour
+change vs stock 7.0.2 for >100-deep structures; no production path
+is known to reach it.
+
+### Task 2 — media redirect whitelist + Range MAC (upstream 4ac0017)
+
+Ported with its tests (media download, link preview, frame
+dispatch). The commit is broader than its title: caller-passed
+media `host` is trusted, a caller-set Range header makes the
+download partial (MAC skipped), only 301/302/303/307/308 are
+followed as redirects (a 304 with Location is not one), thumbnails
+honour `fetchOpts.maxContentLength`, `timeout: 0` is honoured,
+quoted charsets decode, `3fff::/20` is blocked.
+
+**Collision finding (plan Risk #1, real):** flags-on verification
+caught the hybrid media gate diverging from the newly ported TS
+semantics. Upstream widened "partial download" to include
+caller-set Range headers in `options.headers`, but the R-5 gate in
+`downloadContentFromMessage` only excluded
+`opts.startByte`/`opts.endByte` — so with `BAILEYS_HYBRID_MEDIA=1`
+a Range download went to the Rust session, which always verifies
+MAC over the full content and failed with MEDIA_TRUNCATED where TS
+now succeeds. Fix (in the same commit): the gate detects a
+caller-set Range header across the `HeadersInit` shapes (Headers
+instance, entry array, record; case-insensitive) and stays on TS,
+per the gate's own documented invariant. After the fix: targeted
+media/link-preview suites 90/90 flags off AND flags on; media
+parity 10/10 groups; compression parity 55/55. R-5 and R-8 wiring
+otherwise byte-untouched by the port (link-preview differs from
+upstream's post-image only by the R-8 decompressor selection).
+
+### Task 3 — unwrapDeviceSentMessage (upstream 793d884)
+
+Ported with its tests. Unwrapping a device-sent message now keeps
+the outer `messageContextInfo` (`messageSecret`, association, bot
+metadata) merged into the inner context; `@bot` senders classify
+as 1:1 chats. Jest decode/process-message 29/29 in both modes.
+
+### Task 5 — SQLite auth + migrator + multi-file hardening (upstream c4b691d, 38def68)
+
+Files taken from the v7.1.0 tag's final versions (the combined
+c4b691d + 9f8bdd1 + 38def68 state), verified free of monorepo
+imports and of any LockManager dependency: new
+`use-sqlite-auth-state.ts` and `migrate-auth-state.ts`, and the
+hardened `use-multi-file-auth-state.ts` (atomic tmp+rename writes,
+`.bak` recovery, exported `AuthFileCorruptError`, refcounted file
+locks, `clear()`/`list()`/`listIds()`; `fixFileName` and the
+on-disk format unchanged). The auth-utils hunks of c4b691d were
+NOT taken (Tranche 2, Task 12, per the plan's split).
+`better-sqlite3` added as an optional peer (`^11.0.0 || ^12.11.1`)
+and a devDependency (`^12.11.1`, the version base-wa-esm already
+carries), plus `@types/better-sqlite3` (upstream carries it; the
+type-only import needs it).
+
+**Deviation, recorded:** the tag's `SignalKeyStore` interface
+declares the optional `list?`/`listIds?` members the new adapters
+implement and the migrator consumes; without them the build fails.
+Only those two optional members (with their doc comments) were
+pulled forward into `src/Types/Auth.ts`; `RecordRef` and
+`transactWith` remain Tranche 2 as planned.
+
+**Verification:** new suites `use-sqlite-auth-state` (creds
+round-trip, key set/get/delete with `null` = delete, second
+instance over the same DB, list/listIds enumeration) and
+`migrate-auth-state` (identical id sets incl. a `sender-key` id
+containing `::`, value equality, resume run copies no key records
+and leaves data intact) — 10/10 with the existing auth-utils
+suite, flags off and flags on. Step 6 (migration against a real
+folder shape): no production auth folder exists in this
+environment (Jev's lives on his container), so the check ran
+against a synthetic folder written in the exact old stock on-disk
+format — creds, pre-keys, a session record, a `sender-key` file
+with a `--`-mangled `::` id, an `app-state-sync-key` file with a
+`__`-mangled `/` id, and the `tctoken` `__index` sentinel. Result:
+`verified: true`, zero warnings, per-type id sets identical
+between adapters (all mangled ids decoded back correctly, the
+sentinel untouched), session record and creds byte-identical
+(sha256 of the BufferJSON form) through both adapters. Running the
+same check against a copy of the live folder remains available to
+Jev on his container.
+
+### yarn.lock incident
+
+Twice during this tranche (Tasks 4 and 5), running `npm install`
+in this environment rewrote `yarn.lock` from the committed Berry
+format to Yarn v1 format as a side effect. The plan never ordered
+touching it; both times it was restored with
+`git checkout -- yarn.lock`, and the final tree carries the
+committed Berry lockfile unchanged. (Repo AGENTS.md independently
+forbids committing a lockfile regenerated by a different package
+manager.)
+
+### Final tranche verification (fresh, on the final tree)
+
+- `npm run build` exit 0.
+- Full jest serial (`--runInBand`): **flags OFF 555/555 tests,
+  41/41 suites; flags ON (all seven) 555/555, 41/41 suites** —
+  identical counts; baseline before the adaptation was 536/536,
+  38 suites (the count rose with ported and new tests, none lost).
+- Native harnesses: smoke PASS; codec parity 243/243 + codec
+  routing PASS; proto parity 620/620 + proto routing PASS; noise
+  interop ALL PASSED; signal interop 19/19 + signal state 4/4;
+  media parity 10/10 groups; history parity 26/26 (after the
+  Task 1 fixture adjustment above); appstate parity 91/91 +
+  encode 77/77; compression parity 55/55.
+- Load harness (1-run pass; the committed 3-run
+  `bench/load-results.json` baseline left untouched): RSS/account
+  at 50 accounts under load, hybrid 637.7 KB vs TS 3650.8 KB
+  (−82.5%, inside the baseline's −82…−85% band); throughput
+  ~6.4× TS at 50 accounts; lag burst-window p99 24.74 ms (baseline
+  band 28–45 ms; receivers processed 176 messages during the
+  burst, as in the baseline). **No regression** on RSS slope or
+  lag p99. The <20 ms lag gate remains NOT MET, as before.
+- Re-pairing smoke (plan's per-tranche item) was NOT run: no live
+  account is available in this environment. Tranche 1 touches no
+  pairing-window code (see the ROLLOUT.md 401 section, updated),
+  and the pairing-path regression test passes in the suite.
+
+### Invariant change
+
+ROLLOUT.md updated: flags off no longer means byte-for-byte stock
+7.0.2. The baseline is now "7.0.2 + 7.1.0 adaptation Tranche 1":
+the adopted fixes are flag-independent TS-layer changes; the
+hybrid flags still only choose whether the Rust module paths run.
+
 ## Not done / next
 
 - No push performed (main agent pushes via GitHub API after review).
-- Bot runs the validated hybrid build in normal use. Next steps
-  are Jev's call: close this implementation out, or pick up the
-  known remainders (compression standalone counter, lag gate,
-  unexecuted CI / other-platform prebuilds, untested tarball
-  install).
+- Tranche 1 of the 7.1.0 adaptation is complete (Phase 14 above).
+  Tranche 2 (plan Tasks 6–20: the Stage race-fix series, media_conn
+  host binding, app-state closed-connection fix, and the
+  conditional 408/409 task — its Task 6 audit on base-wa-esm
+  already returned GO) has not been started; it begins on Jev's go.
+- Known remainders unchanged: compression standalone counter, lag
+  gate (<20 ms p99), unexecuted CI / other-platform prebuilds,
+  untested tarball install.
