@@ -2454,18 +2454,61 @@ backends instead of faulting (expected cost ≈ the generic line).
   counts also confirm the Phase 12/401-investigation total of 536.)
 - `npm run build` exit 0. Workflow YAML re-validated after the edit.
 
+### Live validation on Jev's container (2026-12-05 23:37-23:46 UTC, kuro)
+
+Jev reinstalled the new prebuild in kuro, re-enabled all seven
+flags, did a full panel Stop/Start, and re-ran the Stage 1 eval
+that originally crashed. Package in use is
+`@whiskeysockets/baileys` (Jev: no longer Elaina).
+
+- Stage 1: all seven flags ON; media round-trip LULUS, compression
+  round-trip LULUS, signal core TERBUAT. No SIGILL. The first run
+  errored in the eval itself, not the library: it passed the whole
+  `encryptMediaHybrid` result object to `decryptMediaHybrid` instead
+  of `enc.encFile` (`Buffer.from` rejected the object). Corrected
+  eval, re-run, LULUS.
+- Stage 2 (live traffic, counters reset first): codec rustEncode 2,
+  tsEncode 0, nativeFallbacks 0; signal ops 22, mutationCommits 6;
+  media rustKeys 3, rustEncrypts 2, rustDecrypts 1471, nullReturns 0;
+  history rustRuns 1, batches 18, records 5062, maxBatchRecords 500,
+  maxBatchBytes 1042995, maxRecordBytes 74085; appstate all 0;
+  compression all 0; nullReturns 0 in every module. The history
+  batch cap (500 records / ~1.04 MB) held exactly as designed.
+- App-state closing test (after fixing the eval's `chatModify`
+  argument order to `chatModify({ archive: true }, jid)`):
+  rustEncodes 2, rustPatches 2, resyncs 0 — encode and apply both
+  directions, no failed MAC/LTHash verification.
+- Media bench, 5 MB, software path (container CPU has no AES-NI /
+  SHA-NI): encrypt 58 MB/s, decrypt 153 MB/s, data intact.
+- Memory check, 2000 media encrypt/decrypt rounds: heapUsed
+  35.9 -> 35.7 MB; external 11.9 -> 60.6 MB on the first run. A
+  repeat run without restart: heapUsed 60.6 -> 34.5 MB, external
+  19.0 -> 16.5 MB. Verdict: allocator retention + GC timing, not a
+  leak — leaking memory does not fall on its own.
+- SIGILL verdict: closed with live proof on the machine that found
+  it. The software fallback path now has a live run, not only
+  disassembly evidence.
+
 ### Honest limits
 
-- We cannot execute on a SHA-NI-less CPU in this environment; the
-  no-crash guarantee for such machines rests on the disassembly /
-  dispatch evidence above plus the crates' documented detection
-  behaviour, not on a live run. Jev's container is the first real
-  test of the software-fallback path.
+- The compression module's standalone routing counters
+  (rustCompresses / rustDecompresses) are still 0 in live traffic:
+  no compressed stanza or link-preview gzip/deflate fetch moved
+  them in the observed windows. Its inflate path is proven
+  through the history module (5062 records above) and lab parity
+  55/55; production call sites are `decompressingIfRequired`
+  (compressed stanzas), the history inflater, and link-preview
+  response decoding. There is no production deflate caller.
 - The CI workflow remains unexecuted in CI (as before); only the
   committed linux-x64 prebuild is verified.
+- The lag p99 <20 ms gate remains unmet from the synthetic load
+  test (28-45 ms); live traffic above did not re-measure it.
 
 ## Not done / next
 
 - No push performed (main agent pushes via GitHub API after review).
-- Jev to reinstall on the container and re-run the Phase-1 eval
-  (media round-trip) that originally crashed.
+- Bot runs the validated hybrid build in normal use. Next steps
+  are Jev's call: close this implementation out, or pick up the
+  known remainders (compression standalone counter, lag gate,
+  unexecuted CI / other-platform prebuilds, untested tarball
+  install).
