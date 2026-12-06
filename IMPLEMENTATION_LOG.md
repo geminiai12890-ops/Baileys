@@ -2671,14 +2671,349 @@ ROLLOUT.md updated: flags off no longer means byte-for-byte stock
 the adopted fixes are flag-independent TS-layer changes; the
 hybrid flags still only choose whether the Rust module paths run.
 
+## Phase 15 — 7.1.0 adaptation, Tranche 2 (plan Tasks 6–20)
+
+The interlocked Stage race-fix bundle, executed in series order
+after Tranche 1 (Phase 14). Jev's standing instruction for this
+tranche: continue automatically task to task, each task fully
+finished (gate + follow-ups) before the next begins.
+
+### Task 6 — consumer `query()` audit (gate for Task 20)
+
+Done by the main agent on the real consumer codebase
+**base-wa-esm** (uploaded by Jev; the plan's "kuro audit",
+retargeted — base-wa-esm is the actual test vehicle): ZERO direct
+`sock.query(` call sites in src/plugins/index; `onWhatsApp` used
+only in `plugins/owner/addowner.js` + `addprem.js` as
+`await conn.onWhatsApp(target).catch(() => [])` followed by a
+length check (a 408 throw lands in the same catch → same
+user-visible outcome as today; only nuance: timeout becomes
+indistinguishable from unregistered, already true de facto);
+`groupMetadata` goes through `src/services/group-cache.js`
+wrapped in try/catch → undefined; NO manual query `attrs.id`
+anywhere (the `attrs:` hits are message-building only) → no 409
+trigger surface; no 408-specific catches. **Verdict: GO for both
+408 and 409.** Task 20 therefore ran in full.
+
+### Task 7 — Stage 0 regression tests (upstream 4f672e0) — aef26da
+
+14 test files ported verbatim. On our base 13/14 suites behave as
+designed (`it.failing` inverts while defects exist). One
+exception: the H7 corrupted-creds case already PASSED because
+Tranche 1 Task 5 had already brought the hardened adapter — its
+marker was flipped to `it` on the spot (the file later adopted
+its final upstream form wholesale; see Task 12 note below).
+The commit's scaffolding hunks (`process-message.ts` +39,
+`generics.ts` +1) were NOT taken: every ported test runs without
+them on our base. Test→defect→closing-task map: nested-tx→H0→T9;
+delete-migrate-race→H4→T9/T10; cache-divergence→H6→T11;
+multi-file atomic→H7→T5(done)/T12; lid-migration→H8→T10;
+retry-counter→H9→T13; decrypt-parallel→H10→T9/T17;
+flush-race→M6→T14; query-timeout→M9→T20; pre-key-upload→M2→T17;
+saveidentity→H3→T10; prekey-queues→H2→T8; decode-frame→M10→T14;
+protocol-guard→already green on our base.
+
+### Task 8 — Stage 1, LockManager (7411fda) — 94971d3
+
+Clean cherry-pick (parent tree identical to our base for the
+touched files, as the plan verified). Gate: lock-manager +
+prekey-queues + auth-utils suites pass; build clean;
+signal-state 4/4.
+
+### Task 9 — Stage 2, transactWith (a969df4) — 428c6cc + 4e25352
+
+Non-libsignal part cherry-picked; `src/Signal/libsignal.ts`
+ported manually per-hunk (all 9 upstream call sites converted:
+sender-key ops lock `sender-key:<senderName>`, session ops lock
+`session:<addr>`, deleteSession locks the actual session ids —
+H4, migrateSession locks `device-list:<user>` + every PN/LID
+session pair — H4; the unsafe pre-lock get+store in
+processSenderKeyDistributionMessage removed, per upstream).
+
+**Ruling (recorded):** the 7 R-4 hybrid override wrappers
+(decryptMessage / encryptMessage / injectE2ESession /
+decryptGroupMessage / processSenderKeyDistributionMessage /
+encryptGroupMessage / getSenderKeyDistributionMessage) keep the
+legacy `parsedKeys.transaction(work, key)`. They are part of the
+R-4 delegation block the plan forbids touching, they resolve the
+LID address INSIDE the transaction (the record actually touched
+is only known after resolution, so upstream's pre-computed record
+scope has no faithful counterpart), and the B3 contract requires
+`keys.transaction()` to keep working throughout the plan. The
+hybrid deleteSession/migrateSession wrappers delegate to the
+converted TS implementations, so those two ops get the new
+locking on both paths. `transaction()` itself gained the H0
+heldLocks gating in auth-utils, which improves the legacy path
+too.
+
+**Gate (hard): GREEN.** signal-interop 19/19; signal-state 4/4;
+full jest 602+6 todo / 57 suites in BOTH flag modes.
+Harness-invocation notes (pre-existing design, not regressions):
+signal-interop must run with `BAILEYS_HYBRID_SIGNAL=1` (its Rust
+peer asserts the core exists); signal-state manages the flag
+itself and asserts the core is absent before setting it, so it
+must run WITHOUT the env preset.
+
+### Task 10 — Stage 3, signal races H1/H3/H8/M11 (0704dec) — eb3c3ed + 9b9683f
+
+Non-libsignal part cherry-picked (messages-recv LID-migration
+LockManager, identity-change-handler in-flight set, auth-utils
+single-`withLocks` set path). libsignal part ported manually:
+H1 (pkmsg identity save inside the transactWith scope), H3
+(saveIdentity wrapped in transactWith over
+[identity-key, session]), wire-id pre-resolution + pinned
+storage for decrypt/encrypt/inject, deleteSession pre-resolves
+each jid to its wire id. Adaptations vs upstream's diff shape:
+our `signalStorage` already takes the resolver as a parameter
+and our resolver already lives at repository scope, so the
+"lift helper to module level" and "add pinnedResolver
+parameter" hunks were already our shape — pinning is just a
+different resolver argument. Per-hunk categorisation: the
+converted repository methods are the flags-off path AND the
+store-surgery ops both paths share (deleteSession /
+migrateSession — the latter deliberately unchanged by Stage 3
+upstream); delegated ops keep their Task 9 discipline.
+Gate: targeted suites pass; interop 19/19; state 4/4.
+
+### Task 11 — Stage 4, cache divergence H6 (790ce5b) — fc772e8
+
+Clean cherry-pick. Gate: cache-divergence suite green;
+signal-state 4/4.
+
+### Task 12 — Stage 5 remainder, auth-utils H7 hunk (c4b691d) — 4f4f232
+
+Our `auth-utils.ts` was byte-identical to c4b691d's parent, so
+taking c4b691d's version of that one file is exactly the hunk
+(cache tombstone filtering: cached `null` is a miss, re-check
+cache after lock reacquisition, evict instead of caching null)
+and nothing else — verified by `--stat` (only auth-utils.ts).
+The commit's other files were already covered by Tranche 1
+Task 5. Follow-up closure: the Stage 0 multi-file atomic test
+file was adopted in its final v7.1.0 tag form (6d996e8) —
+torn-write as a real `it` with the upstream-relaxed assertion,
+multi-key set as `it.todo` (a SQLite-only guarantee upstream
+itself defers). Gate: auth suites pass; interop 19/19.
+
+### Task 13 — Stage 6, retry counter H9 + M12 (7fb7da2) — 1053bd8
+
+Clean cherry-pick. The 7.0.2 security guard on the retry path
+(`key.fromMe` check, GHSA-mchp) verified present at the same
+handler position after the port (our line 1577 vs stock 1527 —
+shifted by series additions only). Gate: retry suites pass.
+
+### Task 14 — Stage 7, event-buffer M6 + noise M10 (508cdc6) — fac030e
+
+One conflict, fully explained by series context: our 7.0.2
+certificate-chain verification block in `noise-handler.ts`
+(absent in the Stage parent) shares an anchor with upstream's
+`__testOnly_ivForCounter` insertion; resolved by keeping both.
+**M10 cross-check against the Rust side (read-only): NO
+counterpart exists.** `native/src/noise.rs` `generate_iv()`
+allocates a fresh `[u8; 12]` per call (value semantics — no
+shared mutable IV buffer), and `NoiseState` methods take
+`&mut self` behind synchronous napi calls, so there is no async
+interleave window of the kind the TS decodeFrame mutex closes.
+Nothing to fix on the Rust side. Gate: flush-race +
+decode-frame + frame-dispatch + pairing-path suites pass;
+noise-interop ALL PASSED.
+
+### Task 15 — Stage 8, idempotency M8 + LTHash M7 (9f8bdd1) — 73f9c6e + 2b48648
+
+Ported without the socket.ts hunk (M9, held for Task 20) and
+without the multi-file hunk — the latter verified as already
+covered by Task 5's final file (its substance, `any`→`unknown`
+in writeData/readData, is present verbatim). chat-utils
+conflict was import placement only (our R-7 bridge import vs
+the new `LTHashMismatchError` class); both kept, Hybrid
+reference count unchanged (24).
+
+**Follow-up found by the tranche's own verification (the
+important one):** M7 changes `decodePatches`' contract — a
+snapshot-MAC mismatch now THROWS `LTHashMismatchError` instead
+of warn+break. Three of our own R-7 artifacts still encoded the
+old contract and were updated to the new one, keeping the
+parity claims intact in their new form: (1) the hybrid adapter
+in chat-utils mapped Rust's `applied-snapshot-mac-mismatch`
+status to the OLD warn+break — it now folds mutations, adopts
+state, and throws the identical `LTHashMismatchError`, so
+flags-on and flags-off stay behavior-identical (probe-verified:
+TS throws at the diverged patch; hybrid previously resolved
+with the diverged state); (2) `rollout-wiring.test.ts`'s
+skip-and-continue case now asserts both paths throw identically;
+(3) the appstate parity harnesses' mismatch cases (parity
+cases 5/7/10, encode chain decode + combined patch) now assert
+the throw + the bridge's structured status instead of comparing
+a returned diverged state that post-M7 no longer exists.
+Parity counts moved accordingly: appstate 91→89, encode 77→71
+(assertions replaced, and decode loops now stop at the mismatch
+patch exactly like the real sync flow). Gate: idempotency +
+process-message + app-state suites pass; both parity harnesses
+green; full jest flags-on 622+4 / 61 suites.
+
+### Task 16 — Stage 9, single-flight (9f091f7) — ff2ff15
+
+Clean cherry-pick; `socket.ts` verified untouched (the 409
+machinery stays Task 20's). Gate: generics + offline suites pass.
+
+### Task 17 — Stage 10 (e524594) + pre-key update fix (d63e73e) — 79acafc + 632283e
+
+Per-chat keyed decrypt mutex, tc-token, partial-encrypt,
+per-collection app-state, and the pre-key alloc/commit split in
+`uploadPreKeys`. socket.ts auto-merged; its diff verified
+confined to the upload-pre-keys restructure + one type import —
+the R-2 `makeNoiseHandlerForSocket` selection block is
+untouched (context line only).
+
+**Sequencing correction to the plan (recorded):** the plan
+assumed the alloc/commit split already existed in our base and
+ordered d63e73e before e524594. In fact the split ARRIVES WITH
+e524594 — our 7.0.2 `getNextPreKeysNode` still returned
+`{ update, node }`. Executed as: e524594 first, then the
+d63e73e test went red against the split (TDD), then the
+d63e73e hunk (non-enumerable deprecated `update` getter) turned
+it green; commit order swapped for that reason.
+Checked-not-applicable, per plan: `8fceeee`, `e0d7b2c`,
+`b6df2f6` (libsignal-7-era store/bridge files; no equivalent
+surface in this TS repository). Gate: decrypt-parallel green as
+a real test; prekeys-node-update green; noise-interop ALL
+PASSED; signal-interop 19/19; full jest both modes
+623+4 / 62 suites.
+
+### Task 18 — media_conn host binding, #2588 (89e35c5) — 6c5c4d8
+
+Manual per-hunk port (cherry-pick as scaffolding, every file's
+diff reviewed against upstream's); `.gitignore` and
+`Example/benchmark.ts` excluded per plan. media_conn machinery
+moved to the base socket; `getMediaHost()` threaded through
+chats (extractSyncdPatches/decodePatches), chat-utils
+(extract/downloadExternal*), history, and process-message's
+context. Adaptations and findings:
+- Our R-6 hybrid branch in `downloadAndProcessHistorySyncNotification`
+  has its OWN `downloadContentFromMessage` call — it now also
+  receives `host` (without this, HISTORY=1 downloads would have
+  kept hitting DEF_MEDIA_HOST while the TS path used the
+  per-socket host).
+- End-of-connection clearing of `mediaConn` added inside the
+  base socket's `end()` (upstream's tag does it via the
+  lifecycle `connectionEndHandlers`, which are Deferred in this
+  plan; the flat commit's messages-send comment claims a base
+  teardown that the flat socket.ts doesn't contain).
+- The same commit bundles one change beyond host binding,
+  ported with it: relayMessage's outer legacy
+  `keys.transaction(..., meId)` wrapper removed (H0 completion —
+  a nested transactWith defers its durable commit to the outer
+  transaction, letting a concurrent decrypt commit over a staged
+  encrypt advance; upstream documents the bench trace).
+- Lifecycle-dependent hunks: none present in this commit's src
+  diff beyond the above (the CB:success pre-fetch is
+  lifecycle-independent and was ported).
+- **R-5 gate re-check:** `messages-media.ts` untouched by this
+  task; the caller-Range-header gate from Tranche 1 Task 2
+  verified intact (lines ~710–732, ~808).
+Gate: media-download + history + frame-dispatch suites pass in
+both modes; history parity 26/26; media parity 10/10; appstate
+parity 89.
+
+### Task 19 — app-state work from closed connections (a1ace04) — 6e77b69
+
+Ported in intent, adapted in shape: upstream's parent has the
+restructured per-collection `syncAppStateCollection`; ours is
+the 7.0.2 monolithic `resyncAppState`. The generation-counter
+mechanism was mapped onto our structure: `appStateConnection`
+counter + `isAppStateConnectionActive()` (generation match &&
+`ws.isOpen`), checked in the resync while-loop, after each page
+query (in-flight page results are neither processed nor
+committed), and before mutation events are emitted; `appPatch`
+asserts the connection after resync and after encode (Boom
+`Connection Closed`, statusCode DisconnectReason.connectionClosed
+= 428); `doAppStateSync`
+returns early if its connection ended; the existing
+`registerSocketEndHandler` (our equivalent of upstream's
+`registerConnectionEndHandler`) increments the counter.
+Gate: chats + app-state-resilience suites pass; appstate
+parity 89 + encode 71.
+
+### Task 20 — query() 408/409 semantics (9f8bdd1 M9 + tag form) — 20dedc3
+
+Ran in full (Task 6 verdict GO). `waitForMessage` replaced with
+the v7.1.0 tag form: timeout throws Boom with
+`statusCode: DisconnectReason.timedOut` (408) and
+`data: { msgId, timeoutMs }`; a second waiter on an in-flight
+tag throws Boom 409 `duplicate in-flight query tag`; duplicate
+server responses are warned-and-dropped. No internal callers
+were wrapped in try/catch — upstream wraps none, and deviating
+would create behavior nobody else has. Contract test ported
+from the tag (`socket.query-timeout.test.ts`); note it is a
+stand-in contract pin by upstream's own design ("full socket
+plumbing isn't reachable from a unit test") — production
+compliance rests on the implementation being the tag's code
+verbatim plus the integration suites. **This is the plan's only
+consumer-visible behavior change** (see ROLLOUT.md).
+Gate: query-timeout + frame-dispatch + pairing-path pass; full
+jest both modes green (below).
+
+### Stage 0 closure — explicit exceptions
+
+All Stage 0 regression tests are green as real tests EXCEPT
+two, recorded here per Task 7's gate: `pre-key-upload.test.ts`'s
+two M2 cases remain `it.failing` — **identical to upstream's
+own v7.1.0 tag**, where they were never flipped (the file's
+stand-in models the pre-fix pattern permanently). The production
+M2 behavior is covered by the Stage 10 alloc/commit split
+(Task 17) and `prekeys-node-update.test.ts`. Remaining
+`it.todo` markers (saveidentity torn-reader, flush-race
+createBufferedFunction, query-timeout duplicate-tag) likewise
+mirror upstream's deferred reproductions.
+
+### Final tranche verification (fresh, on the final tree)
+
+- `npm run build` exit 0.
+- Full jest serial (`--runInBand`): **flags OFF 625 passed +
+  5 todo, 62/62 suites; flags ON (all seven) 625 + 5, 62/62** —
+  identical counts. (Baseline: 555/41 after Tranche 1; the rise
+  is ported Stage tests + new suites, none lost.)
+- Native harnesses: smoke PASS; codec parity 243/243 + routing
+  PASS; proto parity 620/620 + routing PASS; noise interop ALL
+  PASSED; signal interop 19/19 + signal state 4/4; media parity
+  10/10 groups; history parity 26/26; appstate parity 89 +
+  encode 71 (counts moved by the M7 contract — see Task 15);
+  compression parity 55/55.
+- Load harness (two 1-run samples; the committed 3-run
+  `bench/load-results.json` baseline left untouched, per
+  Phase 14 precedent): RSS slope hybrid 0.48 / 0.60 MB per 1k
+  msgs vs TS 4.75 / 4.73 — no regression; RSS/account at 50
+  accounts under load 673 / 656 KB (hybrid). Lag burst-window
+  p99: 54.31 ms in the first sample (taken immediately after
+  the full verification battery on this 1.5-CPU VM) and
+  35.51 ms in the second — inside the recorded baseline band
+  (28–45 ms); receivers processed a median 176 messages during
+  the burst in both samples, as in the baseline. **No lag
+  regression**; the <20 ms p99 gate remains NOT MET, as before.
+  Whether the per-chat mutex (Task 17) improves lag beyond the
+  band cannot be claimed from these samples.
+- Re-pairing smoke was NOT run (no live account in this
+  environment); pairing-path + frame-dispatch regression suites
+  pass, and Tranche 2's socket.ts changes are covered by them
+  plus the full suite in both modes.
+- yarn.lock untouched throughout the tranche (no dependency
+  changes; the Berry lockfile in the tree is the committed one).
+
+### Invariant change
+
+ROLLOUT.md updated: the baseline is now "7.0.2 + 7.1.0
+adaptation Tranches 1+2", and the 408/409 query() semantics are
+documented there as the adaptation's one consumer-visible
+behavior change.
+
 ## Not done / next
 
 - No push performed (main agent pushes via GitHub API after review).
-- Tranche 1 of the 7.1.0 adaptation is complete (Phase 14 above).
-  Tranche 2 (plan Tasks 6–20: the Stage race-fix series, media_conn
-  host binding, app-state closed-connection fix, and the
-  conditional 408/409 task — its Task 6 audit on base-wa-esm
-  already returned GO) has not been started; it begins on Jev's go.
+- Tranches 1 and 2 of the 7.1.0 adaptation are complete
+  (Phases 14 and 15 above). The adaptation plan is fully
+  executed; the Deferred register (libsignal 7/WASM stack,
+  NoiseSession move, persistent lifecycle, message-secret
+  addons, protococktail pipeline) remains untouched, each with
+  its recorded trigger condition.
 - Known remainders unchanged: compression standalone counter, lag
   gate (<20 ms p99), unexecuted CI / other-platform prebuilds,
   untested tarball install.

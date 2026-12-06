@@ -66,11 +66,13 @@ binary silently takes the crates' software backends: slower crypto,
 
 - Every hybrid path is behind an environment flag
   `BAILEYS_HYBRID_<MODULE>=1`. **All flags default to OFF.**
-  Invariant (updated by the 7.1.0 adaptation, Tranche 1 — see
-  IMPLEMENTATION_LOG.md Phase 14): with all flags off the library is
+  Invariant (updated by the 7.1.0 adaptation, Tranches 1+2 — see
+  IMPLEMENTATION_LOG.md Phases 14–15): with all flags off the library is
   **7.0.2 + the adopted 7.1.0 fixes** (proto field 115, media
   redirect/MAC corrections, deviceSentMessage unwrap, hardened auth
-  adapters), with every hybrid module inert. The adopted fixes live
+  adapters, the Stage 1–10 concurrency/race-fix series, media_conn
+  host binding, app-state closed-connection guard, and the query()
+  408/409 semantics below), with every hybrid module inert. The adopted fixes live
   in the TS layer and are **flag-independent** — they apply whether
   or not any hybrid flag is on; the flags only choose whether the
   Rust module paths run. Before the adaptation this line read
@@ -92,7 +94,7 @@ binary silently takes the crates' software backends: slower crypto,
   structures, identity buffers, pre-key deletions as `null`). A stock
   build reads everything a hybrid build wrote, and vice versa.
 - **Auth adapters (7.1.0 adaptation, Tranche 1):** the base is now
-  "7.0.2 + 7.1.0 adaptation Tranche 1". Alongside the hardened
+  "7.0.2 + 7.1.0 adaptation Tranches 1+2". Alongside the hardened
   `useMultiFileAuthState` (atomic tmp+rename writes, `.bak` recovery,
   `AuthFileCorruptError` on torn files), two additive adapters from
   upstream are available: `useSqliteAuthState({ dbPath })` (async,
@@ -101,6 +103,19 @@ binary silently takes the crates' software backends: slower crypto,
   adapters with id-set verification and resume. Neither changes the
   default: multi-file remains the default behaviour, nothing is
   migrated automatically, and record formats are unchanged.
+- **Consumer-visible behavior change (Tranche 2, Task 20 — the
+  adaptation's only one):** `query()` no longer resolves
+  `undefined` on timeout. A timed-out query now **throws** a Boom
+  with `output.statusCode === 408` (`DisconnectReason.timedOut`)
+  and `output.data = { msgId, timeoutMs }`; reusing a message tag
+  that is still in flight throws a Boom with statusCode **409**.
+  Internal callers (`onWhatsApp`, `fetchStatus`, …) were not
+  wrapped — exactly as upstream ships it — so a timeout inside
+  them now propagates as that throw instead of an empty result.
+  Consumers that treated an empty/`undefined` result as "not
+  found" should catch the 408 instead. (Adopted after the Task 6
+  audit of the base-wa-esm consumer returned GO; see
+  IMPLEMENTATION_LOG.md Phase 15.)
 
 ## Rollback procedure
 
